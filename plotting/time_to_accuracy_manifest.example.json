@@ -1,0 +1,52 @@
+{
+  "metric": "perplexity",
+  "metric_scale": 1.0,
+  "time_unit": "hours",
+  "timing_reduction": "last",
+  "smoothing_window": 1,
+  "target": {
+    "value": 3.0,
+    "direction": "at_most",
+    "label": "Target perplexity"
+  },
+  "output_dir": "../figures/time_to_accuracy",
+  "output_stem": "llama_time_to_accuracy",
+  "plot": {
+    "figure_size": [20, 11],
+    "font_family": "Nimbus Roman",
+    "font_size": 75,
+    "tick_font_size": 75,
+    "legend_font_size": 42,
+    "line_width": 6,
+    "marker_size": 24,
+    "marker_every": 20,
+    "grid_width": 1.2,
+    "spine_width": 2,
+    "legend": "separate",
+    "legend_columns": 3,
+    "y_label": "Perplexity"
+  },
+  "methods": [
+    {
+      "id": "bf16",
+      "label": "BF16",
+      "style_key": "bf16",
+      "simulation_result": "../simulations_llm/simulation_matrix_results/<simulation-run>/experiment_0_causal_llama_8w/method_0_bf16",
+      "testbed_result": "../testbed_evaluation/llm_hook_matrix_results/<testbed-run>/combo_0_causal_llama/method_0_bf16"
+    },
+    {
+      "id": "dynamiq_mee_5bit",
+      "label": "DynamiQ 5b",
+      "style_key": "dynamiq",
+      "simulation_result": "../simulations_llm/simulation_matrix_results/<simulation-run>/experiment_0_causal_llama_8w/method_1_dynamiQ_mee_5bit_dynamic_bitrate",
+      "testbed_result": "../testbed_evaluation/llm_hook_matrix_results/<testbed-run>/combo_0_causal_llama/method_1_dynamiQ_mee_5bit_dynamic_bitrate"
+    },
+    {
+      "id": "mxfp8",
+      "label": "MXFP8",
+      "style_key": "mxfp8",
+      "simulation_result": "../simulations_llm/simulation_matrix_results/<simulation-run>/experiment_0_causal_llama_8w/method_2_MXfp8",
+      "testbed_result": "../testbed_evaluation/llm_hook_matrix_results/<testbed-run>/combo_0_causal_llama/method_2_MXfp8"
+    }
+  ]
+}

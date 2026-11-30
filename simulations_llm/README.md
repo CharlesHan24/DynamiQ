@@ -24,6 +24,12 @@ For `--launch-mode direct`, ensure that:
 
 ## Required Setup
 
+Install the repository's `requirements.txt`, which pins the standard
+`accelerate==1.6.0` release. No edits to Accelerate's installed source are needed.
+The training scripts use `DistributedDataParallelKwargs` for DDP configuration
+and register the repository's `wrapper_hook` directly on the DDP model after
+`accelerator.prepare()`, sharing the communication state with the training loop.
+
 Before launching simulation jobs, generate the fixed sampling orders and correlated random data:
 
 ```zsh

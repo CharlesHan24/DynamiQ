@@ -16,7 +16,7 @@ import numpy as np
 import torch
 import torch.distributed as dist
 import transformers
-from accelerate import Accelerator, DistributedDataParallelKwargsCustom, InitProcessGroupKwargs
+from accelerate import Accelerator, DistributedDataParallelKwargs, InitProcessGroupKwargs
 from accelerate.logging import get_logger
 from accelerate.utils import ProjectConfiguration
 from datasets import load_dataset
@@ -571,11 +571,7 @@ if __name__ == "__main__":
     comm_state = build_comm_state(args)
     params = comm_state["params"]
 
-    ddp_kwargs = DistributedDataParallelKwargsCustom(
-        bucket_cap_mb=500,
-        comm_hook=wrapper_hook,
-        comm_state_option=comm_state,
-    )
+    ddp_kwargs = DistributedDataParallelKwargs(bucket_cap_mb=500)
     init_process_group_kwargs = InitProcessGroupKwargs(timeout=timedelta(seconds=40000))
     proj_config = ProjectConfiguration(total_limit=1)
 
@@ -678,6 +674,9 @@ if __name__ == "__main__":
         optimizer,
         train_dataloader,
     )
+    # Register on the DDP wrapper, retaining the state shared with the training loop.
+    if isinstance(model, torch.nn.parallel.DistributedDataParallel):
+        model.register_comm_hook(state=comm_state, hook=wrapper_hook)
 
     num_update_steps_per_epoch = math.ceil(len(train_dataloader) / args.gradient_accumulation_steps)
     if overrode_max_train_steps:

@@ -13,7 +13,7 @@ from itertools import chain
 
 import datasets
 import torch
-from accelerate import Accelerator, DistributedDataParallelKwargsCustom, InitProcessGroupKwargs
+from accelerate import Accelerator, DistributedDataParallelKwargs, InitProcessGroupKwargs
 from accelerate.logging import get_logger
 from accelerate.utils import ProjectConfiguration
 from datasets import load_dataset
@@ -413,7 +413,7 @@ if __name__ == "__main__":
     params = comm_state["params"]
     comm_hook = select_comm_hook(args.aggregation_method)
 
-    ddp_kwargs = DistributedDataParallelKwargsCustom(bucket_cap_mb=4000 if "dynamiq" in args.aggregation_method.lower() else 256, comm_hook=comm_hook, comm_state_option=[comm_state])
+    ddp_kwargs = DistributedDataParallelKwargs(bucket_cap_mb=4000 if "dynamiq" in args.aggregation_method.lower() else 256)
 
     init_process_group_kwargs = InitProcessGroupKwargs(timeout=timedelta(seconds=40000))
     
@@ -621,6 +621,9 @@ if __name__ == "__main__":
         overrode_max_train_steps = True
 
     model, optimizer, train_dataloader = accelerator.prepare(model, optimizer, train_dataloader)
+    # Testbed hooks expect a list containing the state shared with the training loop.
+    if isinstance(model, torch.nn.parallel.DistributedDataParallel):
+        model.register_comm_hook(state=[comm_state], hook=comm_hook)
     
 
     # We need to recalculate our total training steps as the size of the training dataloader may have changed.

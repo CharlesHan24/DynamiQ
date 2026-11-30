@@ -21,6 +21,10 @@ pip install torch torchvision torchaudio --index-url https://download.pytorch.or
 pip install -r requirements.txt
 ```
 
+The artifact uses the standard `accelerate==1.6.0` package. No custom classes
+or patches to Accelerate's installed source are required; the LLM scripts
+register their communication hooks directly on the prepared PyTorch DDP model.
+
 After installation, verify:
 
 ```bash

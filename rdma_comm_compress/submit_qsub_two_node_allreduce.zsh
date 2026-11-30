@@ -7,7 +7,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 NODE_SCRIPT="$SCRIPT_DIR/qsub_two_node_allreduce_node.zsh"
 RESULT_ROOT="$SCRIPT_DIR/job_results_dump"
 
-NODES_RAW="chip-207-3,chip-207-6"
+NODES_RAW="${NODES:-}"
 PROJECT="cmic_hpc"
 H_RT=60000
 TMEM="8G"
@@ -35,8 +35,8 @@ Usage:
   ./submit_qsub_two_node_allreduce.zsh [options]
 
 Options:
-  --nodes <csv>            Exactly two hosts from chip-207-1,2,3,4,6.
-                           Default: chip-207-3,chip-207-6
+  --nodes <csv>            Exactly two distinct hosts. Default: $NODES.
+                           Required if NODES is unset; flag overrides NODES.
   --numel <count>          BF16 elements per rank. Default: 8388608
   --iters <count>          Timed iterations. Default: 20
   --warmup-iters <count>   Warmup iterations. Default: 3
@@ -158,7 +158,12 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-nodes=(${(s:,:)NODES_RAW})
+NODES_RAW="${NODES_RAW//[[:space:]]/}"
+if [[ -z "$NODES_RAW" ]]; then
+  echo "Specify hosts with --nodes <csv> or the NODES environment variable" >&2
+  exit 1
+fi
+nodes=("${(@s:,:)NODES_RAW}")
 if (( ${#nodes[@]} != 2 )); then
   echo "--nodes must contain exactly two hosts" >&2
   exit 1
@@ -166,9 +171,8 @@ fi
 
 typeset -A seen_nodes
 for node in "${nodes[@]}"; do
-  node="${node//[[:space:]]/}"
-  if [[ ! "$node" =~ '^chip-207-(1|2|3|4|6)$' ]]; then
-    echo "Unsupported node '$node'. Allowed: chip-207-1, chip-207-2, chip-207-3, chip-207-4, chip-207-6" >&2
+  if [[ ! "$node" =~ '^[A-Za-z0-9][A-Za-z0-9._-]*$' ]]; then
+    echo "Invalid hostname '$node' in --nodes/NODES" >&2
     exit 1
   fi
   if [[ -n "${seen_nodes[$node]:-}" ]]; then
@@ -264,6 +268,13 @@ submit_one() {
     -o "$RUN_DIR/node_${node_index}_${node}.qsub.out"
     -e "$RUN_DIR/node_${node_index}_${node}.qsub.err"
   )
+
+  local build_env
+  for build_env in CC CXX CUDA_HOME TORCH_CUDA_ARCH_LIST EDEN_UTILS_ROOT; do
+    if (( ${+parameters[$build_env]} )) && [[ -n "${(P)build_env}" ]]; then
+      qsub_args+=(-v "$build_env=${(P)build_env}")
+    fi
+  done
 
   if [[ -n "${RING_RDMA_DEBUG:-}" ]]; then
     qsub_args+=(-v "RING_RDMA_DEBUG=$RING_RDMA_DEBUG")

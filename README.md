@@ -50,16 +50,20 @@ pip install -r requirements.txt
 See `ENVIRONMENT_REQUIREMENTS.md` for the tested package versions and the
 non-Python requirements, including CUDA, NCCL, compiler, RDMA, and build tools.
 
-The qsub wrappers assume a conda environment with PyTorch, CUDA, NCCL, and a compatible C++ compiler. As an example, the default values in our local environments are:
+Both the qsub and SSH launchers need CUDA and a compatible GCC installation
+on every worker. Set these paths for your cluster before building or launching
+(the GCC root must contain `bin/gcc` and `bin/g++`):
 
 ```bash
-CONDA_ENV=llm
-CUDA_HOME=/share/apps/cuda-11.8
-GCC_HOME=/share/apps/gcc-8.3
-TORCH_CUDA_ARCH_LIST='8.0;8.6;8.9'
+export CUDA_HOME=/path/to/cuda-11.8
+export GCC_HOME=/path/to/gcc
+export TORCH_CUDA_ARCH_LIST='8.6'  # RTX A6000; adjust for your GPUs.
+export CC="$GCC_HOME/bin/gcc"
+export CXX="$GCC_HOME/bin/g++"
 ```
 
-Override these to your own paths:
+The launchers use the `llm` conda environment by default. These flags can
+override the environment name and toolchain settings:
 
 ```bash
 --conda-env <env-name>
@@ -67,6 +71,13 @@ Override these to your own paths:
 --gcc-home <gcc-path>
 --cuda-arch-list <arch-list>
 ```
+
+For testbed jobs, `--gcc-home` takes precedence over the exported `GCC_HOME`.
+The submitter passes the selected root as a command-line argument to each
+worker, including over SSH. After activating conda, the worker sets
+`CC=<gcc-root>/bin/gcc` and `CXX=<gcc-root>/bin/g++`. Setting only `CC` or `CXX`
+on the submitting host does not override this choice. The RDMA extension's
+PyTorch JIT build uses this worker-side `CC` for NVCC's `-ccbin`.
 
 The same submit wrappers can be used in two ways:
 
@@ -164,6 +175,9 @@ cd "$DYNAMIQ_HOME"
 source ~/.zshrc
 conda activate llm
 
+export CC="$GCC_HOME/bin/gcc"
+export CXX="$GCC_HOME/bin/g++"
+
 python - <<'PY'
 from rdma_comm_compress.ring_allreduce_ext import load_ring_allreduce_ext
 load_ring_allreduce_ext(verbose=True)
@@ -193,6 +207,8 @@ cd "$DYNAMIQ_HOME/testbed_evaluation"
 
 ./submit_qsub_smoke_new_comm_hooks.zsh \
   --launch-mode direct \
+  --gcc-home "$GCC_HOME" \
+  --cuda-home "$CUDA_HOME" \
   --nodes "$DYNAMIQ_NODES" \
   --aggregation-method dynamiQ_aee_5bit \
   --steps 1 \
@@ -261,6 +277,8 @@ cd "$DYNAMIQ_HOME/testbed_evaluation"
 
 ./submit_qsub_llm_hook_matrix.zsh \
   --launch-mode direct \
+  --gcc-home "$GCC_HOME" \
+  --cuda-home "$CUDA_HOME" \
   --nodes "$DYNAMIQ_NODES" \
   --rails 1 \
   --dynamic-pipeline-rdma 1 \

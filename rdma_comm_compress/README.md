@@ -1,7 +1,7 @@
 # Fast BF16 And Quantized Ring All-Reduce
 
-This directory contains a custom ring all-reduce prototype for the chip-207 GPU
-testbed. The implementation is intentionally focused: two GPUs per node,
+This directory contains a custom ring all-reduce prototype for GPU/RDMA
+testbeds. The implementation is intentionally focused: two GPUs per node,
 standard ring order, BF16 tensors, and either raw BF16 or hierarchical MEE
 quantized payloads. Inter-node edges reuse the high-bandwidth staged
 GPU->CPU->RDMA->CPU->GPU transport from
@@ -65,7 +65,8 @@ back to BF16.
 
 In `mode=quantized`, each ring chunk is still logically BF16, but the remote
 payload is compressed with the hierarchical MEE CUDA kernels from
-`/cluster/project2/gcreduce_data/dynamiq_artifact/cuda_kernels/src/srrcomp/eden_utils/`.
+`cuda_kernels/src/srrcomp/eden_utils/` in this repository (override with
+`EDEN_UTILS_ROOT`).
 For `nbits=4`, the compressed RDMA message is about `3.51x` smaller than the
 raw BF16 chunk. The reduce-scatter path uses fused decompress/add/compress
 where possible, and the all-gather path forwards compressed payloads.
@@ -203,16 +204,38 @@ topology guard has already verified `GPU6 <-> GPU7 = NV4`.
 
 ## Launch Commands
 
-Use `chip-207-3` and `chip-207-4` for the current fast two-node runs, or include chip-207-5,chip-207-6 for the fast 4-node runs. Avoid
-`chip-207-1` and `chip-207-2`; it has shown much lower bandwidth.
+Set the hosts for your cluster with `--nodes` or the `NODES` environment
+variable. `--nodes` takes precedence. There is no built-in host list or
+cluster-specific whitelist. The two-node submitter requires exactly two
+distinct hosts; the ring submitter accepts one or more distinct hosts and
+starts two ranks per host. Hostnames, fully qualified domain names, and IPv4
+addresses are accepted.
+
+The extension uses PyTorch's compiler discovery by default. To select a
+CUDA-compatible host compiler, set `CC` (used for NVCC's `-ccbin`) and `CXX`
+(used for C++ sources). Set `CUDA_HOME` if CUDA is not discoverable:
+
+```bash
+cd rdma_comm_compress  # From the repository root.
+export CC=/path/to/gcc
+export CXX=/path/to/g++
+export CUDA_HOME=/path/to/cuda
+export NODES=gpu-a,gpu-b
+./submit_qsub_ring_allreduce.zsh --dry-run
+```
+
+Both submitters forward `CC`, `CXX`, `CUDA_HOME`, `TORCH_CUDA_ARCH_LIST`, and
+`EDEN_UTILS_ROOT` to qsub jobs when set. These paths must exist on each worker.
+The GPU architecture defaults to `8.6`; override `TORCH_CUDA_ARCH_LIST` for
+other GPUs.
 
 Raw BF16 correctness smoke test:
 
 ```bash
-cd /cluster/project2/gcreduce_data/dynamiq_artifact/rdma_comm_compress
+cd rdma_comm_compress  # From the repository root.
 
 ./submit_qsub_ring_allreduce.zsh \
-  --nodes chip-207-3,chip-207-4 \
+  --nodes gpu-a,gpu-b \
   --numel 67108864 \
   --iters 1 \
   --warmup-iters 1 \
@@ -223,10 +246,10 @@ cd /cluster/project2/gcreduce_data/dynamiq_artifact/rdma_comm_compress
 Raw BF16 single-rail performance run:
 
 ```bash
-cd /cluster/project2/gcreduce_data/dynamiq_artifact/rdma_comm_compress
+cd rdma_comm_compress  # From the repository root.
 
 ./submit_qsub_ring_allreduce.zsh \
-  --nodes chip-207-3,chip-207-4,chip-207-5,chip-207-6 \
+  --nodes gpu-a,gpu-b,gpu-c,gpu-d \
   --numel 268435456 \
   --iters 20 \
   --warmup-iters 3 \
@@ -250,8 +273,7 @@ cd /cluster/project2/gcreduce_data/dynamiq_artifact/rdma_comm_compress
 - `--verify` is most meaningful for raw BF16. Quantized mode is lossy, so use
   bandwidth runs and separate numerical-quality checks when evaluating the
   compression strategy.
-- The qsub script allows supported chip-207 hosts, but current fast defaults
-  avoid `chip-207-1` and `chip-207-2`.
+- The submitters require SGE/qsub and a host list supplied by the user.
 
 ## Troubleshooting
 

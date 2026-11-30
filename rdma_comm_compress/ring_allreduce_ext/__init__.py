@@ -77,20 +77,18 @@ def load_ring_allreduce_ext(verbose: bool = False):
     if _EXTENSION is not None:
         return _EXTENSION
 
-    cuda_home = os.environ.get("CUDA_HOME", "/share/apps/cuda-11.8")
-    os.environ.setdefault("CUDA_HOME", cuda_home)
+    cuda_home = os.environ.get("CUDA_HOME") or cpp_extension.CUDA_HOME
     os.environ.setdefault("TORCH_CUDA_ARCH_LIST", "8.6")
-    os.environ.setdefault("CC", "/share/apps/gcc-9.2.0/bin/gcc")
-    os.environ.setdefault("CXX", "/share/apps/gcc-9.2.0/bin/g++")
-    os.environ.setdefault("CUDAHOSTCXX", "/share/apps/gcc-9.2.0/bin/g++")
-    if cpp_extension.CUDA_HOME is None:
+    # PyTorch's JIT loader uses CC for NVCC's -ccbin and CXX for C++ sources.
+    # Leave both unset by default so the installed toolchain can be discovered.
+    if cuda_home is not None:
         cpp_extension.CUDA_HOME = cuda_home
 
     here = Path(__file__).resolve().parent
     eden_root = Path(
         os.environ.get(
             "EDEN_UTILS_ROOT",
-            "/cluster/project2/gcreduce_data/dynamiq_artifact/cuda_kernels/src/srrcomp/eden_utils",
+            here.parents[1] / "cuda_kernels" / "src" / "srrcomp" / "eden_utils",
         )
     )
     eden_csrc = eden_root / "csrc"
@@ -121,7 +119,6 @@ def load_ring_allreduce_ext(verbose: bool = False):
         extra_cuda_cflags=[
             "-O3",
             "-std=c++17",
-            "-ccbin=/share/apps/gcc-9.2.0/bin/g++",
         ],
         extra_ldflags=["-lrdmacm", "-libverbs", "-lcurand"],
         build_directory=str(build_dir),

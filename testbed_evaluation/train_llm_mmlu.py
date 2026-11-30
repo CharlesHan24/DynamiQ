@@ -469,7 +469,7 @@ if __name__ == "__main__":
     params = comm_state["params"]
     comm_hook = select_comm_hook(args.aggregation_method)
 
-    ddp_kwargs = DistributedDataParallelKwargs(bucket_cap_mb=4000 if "dynamiq" in args.aggregation_method.lower() else 256) # avoid rdma buffer overflow...
+    ddp_kwargs = DistributedDataParallelKwargs(bucket_cap_mb=256) # avoid rdma buffer overflow...
 
     init_process_group_kwargs = InitProcessGroupKwargs(timeout=timedelta(seconds=40000))
 

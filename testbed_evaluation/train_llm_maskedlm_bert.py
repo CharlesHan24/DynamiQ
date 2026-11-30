@@ -234,7 +234,7 @@ def parse_args():
         args.init_lr = args.learning_rate
     args.learning_rate = args.init_lr
 
-    dist._DEFAULT_FIRST_BUCKET_BYTES = 4000 * 1024 * 1024 if "dynamiq" in args.aggregation_method.lower() else 256 * 1024 * 1024
+    dist._DEFAULT_FIRST_BUCKET_BYTES = 256 * 1024 * 1024 # if "dynamiq" in args.aggregation_method.lower() else 256 * 1024 * 1024
 
     if args.dataset_name is None and args.train_file is None:
         raise ValueError("Need either a dataset name or a training file.")

@@ -213,7 +213,7 @@ def parse_args():
     parser.add_argument("--to_shrimp", type=str, default="False")
 
     args = parser.parse_args()
-    dist._DEFAULT_FIRST_BUCKET_BYTES = 4000 * 1024 * 1024 if "dynamiq" in args.aggregation_method.lower() else 256 * 1024 * 1024
+    dist._DEFAULT_FIRST_BUCKET_BYTES = 256 * 1024 * 1024
 
 
     if args.dataset_name is None and args.train_file is None:
@@ -413,7 +413,7 @@ if __name__ == "__main__":
     params = comm_state["params"]
     comm_hook = select_comm_hook(args.aggregation_method)
 
-    ddp_kwargs = DistributedDataParallelKwargs(bucket_cap_mb=4000 if "dynamiq" in args.aggregation_method.lower() else 256)
+    ddp_kwargs = DistributedDataParallelKwargs(bucket_cap_mb=256)
 
     init_process_group_kwargs = InitProcessGroupKwargs(timeout=timedelta(seconds=40000))
     

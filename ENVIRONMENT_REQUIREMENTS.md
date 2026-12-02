@@ -3,6 +3,16 @@
 This file records the software stack used for the dynamiQ testbed artifact.
 The Python package versions were checked in the active `llm` conda environment.
 
+The full environment export captured on 2026-11-30 is
+[`environment-llm.yml`](environment-llm.yml). It preserves conda channels,
+exact package builds, and pip versions; only the machine-specific `prefix`
+was removed. This is an experiment-environment snapshot: recreating it requires
+the historical PyTorch nightly builds to remain available, and its
+`srrcomp==0.1.1` entry must be built from this repository's `cuda_kernels/`.
+The export records package metadata, not edits to installed package source or
+external CUDA/GCC/RDMA installations. The setup below describes the public
+artifact installation.
+
 ## Create The Conda Environment
 
 ```bash

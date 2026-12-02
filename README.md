@@ -49,6 +49,9 @@ pip install -r requirements.txt
 
 See `ENVIRONMENT_REQUIREMENTS.md` for the tested package versions and the
 non-Python requirements, including CUDA, NCCL, compiler, RDMA, and build tools.
+The full exported `llm` experiment environment is available in
+[`environment-llm.yml`](environment-llm.yml); see `ENVIRONMENT_REQUIREMENTS.md`
+for the snapshot's recreation limitations.
 
 Both the qsub and SSH launchers need CUDA and a compatible GCC installation
 on every worker. Set these paths for your cluster before building or launching

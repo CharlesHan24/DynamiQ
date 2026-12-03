@@ -3,6 +3,8 @@ from __future__ import annotations
 import argparse
 import csv
 import math
+import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -12,10 +14,9 @@ import numpy as np
 
 EPS = 1e-12
 INPUT_ABS_MAX = 128.0
-DEFAULT_DYNAMIQ_BUCKET_SIZE = 16
-DEFAULT_DYNAMIQ_SUPER_BUCKET_SIZE = 256
-DEFAULT_MXFP8_BUCKET_SIZE = 32
-DEFAULT_MIN_LOG_N = 7
+DEFAULT_GRADIENT_NUMEL = 8388608
+DEFAULT_BUCKET_SIZE = 32
+DEFAULT_MIN_LOG_N = 13
 DEFAULT_MAX_LOG_N = 13
 DEFAULT_BASE_TRIALS = 1000
 DEFAULT_TRIAL_DIVISOR = 40
@@ -23,12 +24,10 @@ DEFAULT_BITSWEEP_N = 8192
 DEFAULT_BITSWEEP_MIN_BITS = 5.0
 DEFAULT_BITSWEEP_MAX_BITS = 8.5
 DEFAULT_BITSWEEP_STEP = 1.0
-DEFAULT_DYNAMIQ_BITS = (5.0, 6.0, 8.5)
-DEFAULT_DYNAMIQ_HEADROOM_BITS = 0.6875 # NOTE
-DEFAULT_NUM_CHUNKS = 512
+DEFAULT_DYNAMIQ_BITS = (4.0, 5.0, 6.0, 8.5)
+DEFAULT_DYNAMIQ_HEADROOM_BITS = 0.625 # NOTE
+DEFAULT_NUM_CHUNKS = DEFAULT_GRADIENT_NUMEL // DEFAULT_BUCKET_SIZE
 DEFAULT_CHUNK_BATCH_SIZE = 64
-DEFAULT_NTRIAL = 100
-DEFAULT_PROGRESS_LOG = Path("biased_error_progress_log.csv")
 DEFAULT_LOGNORMAL_CENTER = math.e ** (-5.1147)
 DEFAULT_LOGNORMAL_SIGMA = 3.1389
 DOUBLE_LOGNORMAL_WEIGHTS = (0.78954294, 0.21045706)
@@ -47,46 +46,109 @@ DYNAMIQ_T48_OVER_T816 = 257.0 / (2.0**17)
 DYNAMIQ_T24_OVER_T48 = 17.0 / 512.0
 DEFAULT_QUANTIZERS = ("AEE", "MEE", "MXFP8", "THC")
 SCALE_ROUNDING_MODES = ("exact", "pow2")
+PROGRESS_WIDTH = 36
 METHOD_CHOICES = (
+    "fixed_range",
     "dynamic_range",
     "dynamic_correlated",
-    "dynamic_correlated_hierarchical",
-    "dynamic_correlated_hierarchical_butterfly",
     "butterfly",
     "mxfp8_e4m3",
     "mxfp8_e4m3_butterfly",
+    "qsgd_saturated",
     "thc_saturated",
     "thc_saturated_butterfly",
 )
 DEFAULT_METHODS = (
     "dynamic_correlated",
-    "dynamic_correlated_hierarchical",
     "butterfly",
     "mxfp8_e4m3_butterfly",
     "thc_saturated_butterfly",
 )
 QUANTIZER_METHODS = {
-    "AEE": {
-        "dynamic_range",
-        "dynamic_correlated",
-        "dynamic_correlated_hierarchical",
-        "dynamic_correlated_hierarchical_butterfly",
-        "butterfly",
-    },
-    "MEE": {
-        "dynamic_range",
-        "dynamic_correlated",
-        "dynamic_correlated_hierarchical",
-        "dynamic_correlated_hierarchical_butterfly",
-        "butterfly",
-    },
+    "AEE": {"dynamic_range", "dynamic_correlated", "butterfly"},
+    "MEE": {"dynamic_range", "dynamic_correlated", "butterfly"},
     "MXFP8": {"mxfp8_e4m3", "mxfp8_e4m3_butterfly"},
+    "QSGD": {"qsgd_saturated"},
     "THC": {"thc_saturated", "thc_saturated_butterfly"},
 }
-HIERARCHICAL_DYNAMIQ_METHODS = {
-    "dynamic_correlated_hierarchical",
-    "dynamic_correlated_hierarchical_butterfly",
-}
+
+
+def format_duration(seconds: float | None) -> str:
+    if seconds is None or not math.isfinite(seconds):
+        return "--:--"
+
+    seconds = max(0, int(round(seconds)))
+    minutes, secs = divmod(seconds, 60)
+    hours, minutes = divmod(minutes, 60)
+    if hours:
+        return f"{hours:d}:{minutes:02d}:{secs:02d}"
+    return f"{minutes:02d}:{secs:02d}"
+
+
+class WorkloadProgress:
+    def __init__(
+        self,
+        total_units: int,
+        *,
+        min_interval: float,
+        stream=sys.stderr,
+    ) -> None:
+        self.total_units = max(1, total_units)
+        self.current_units = 0
+        self.min_interval = max(0.0, min_interval)
+        self.stream = stream
+        self.started_at = time.monotonic()
+        self.last_rendered_at = 0.0
+        self.last_line_length = 0
+        self.label = ""
+        print(
+            "Estimated workload: "
+            f"{self.total_units:,} work units "
+            "(chunk-batch scans, method runs, and bit-group tasks).",
+            file=self.stream,
+            flush=True,
+        )
+        self.render(force=True)
+
+    def advance(self, units: int = 1, label: str | None = None) -> None:
+        self.current_units += units
+        if label is not None:
+            self.label = label
+        self.render()
+
+    def render(self, *, force: bool = False) -> None:
+        now = time.monotonic()
+        if not force and now - self.last_rendered_at < self.min_interval:
+            return
+
+        shown_units = min(self.current_units, self.total_units)
+        fraction = shown_units / self.total_units
+        filled = round(PROGRESS_WIDTH * fraction)
+        bar = "#" * filled + "-" * (PROGRESS_WIDTH - filled)
+
+        elapsed = now - self.started_at
+        rate = shown_units / elapsed if elapsed > 0.0 else 0.0
+        remaining_units = max(0, self.total_units - shown_units)
+        eta = remaining_units / rate if rate > 0.0 else None
+        label = self.label
+        if len(label) > 72:
+            label = label[:69] + "..."
+
+        line = (
+            f"\r[{bar}] {shown_units:,}/{self.total_units:,} "
+            f"{fraction * 100:5.1f}% elapsed={format_duration(elapsed)} "
+            f"eta={format_duration(eta)} {label}"
+        )
+        padding = " " * max(0, self.last_line_length - len(line))
+        print(line + padding, end="", file=self.stream, flush=True)
+        self.last_line_length = len(line)
+        self.last_rendered_at = now
+
+    def close(self) -> None:
+        self.current_units = self.total_units
+        self.label = "done"
+        self.render(force=True)
+        print(file=self.stream, flush=True)
 
 
 @dataclass(frozen=True)
@@ -105,7 +167,7 @@ class LevelSchedule:
         if levels % 2 == 0:
             levels += 1
         return levels
-    
+
     def levels_from_bit_equiv(self, bit_equiv: float) -> int:
         levels = int(round((2.0 ** bit_equiv) - 1.0))
         if levels < 3:
@@ -175,7 +237,7 @@ def solve_mee_error_rate(bits: int) -> float:
             right = mid
 
     return (left + right) / 2.0
-    
+
 
 
 def build_tuned_mee_error_rates() -> dict[float, float]:
@@ -275,10 +337,7 @@ class DynamiQAllocation:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description=(
-            "Fixed-data chunked DynamiQ/MXFP8/THC biased-error simulation. "
-            "The input tensor is generated once, then rerun with varied quantization seeds."
-        )
+        description="Large-scale AEE/MEE/QSGD simulation with bucket-style aggregation."
     )
     parser.add_argument(
         "--min-log-n",
@@ -292,39 +351,45 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_MAX_LOG_N,
         help="Largest log2(N) world size to simulate; default 13 gives N=8192.",
     )
-    parser.add_argument(
-        "--dynamiq-bucket-size",
-        type=int,
-        default=DEFAULT_DYNAMIQ_BUCKET_SIZE,
-        help=(
-            "Coordinates per DynamiQ quantization bucket for dynamic_range, "
-            "dynamic_correlated, the hierarchical ring/Butterfly methods, and butterfly "
-            "(default: 16)."
-        ),
-    )
-    parser.add_argument(
-        "--dynamiq-super-bucket-size",
-        type=int,
-        default=DEFAULT_DYNAMIQ_SUPER_BUCKET_SIZE,
-        help=(
-            "Coordinates per hierarchical DynamiQ super-bucket used for "
-            "normalization, bitrate allocation, and scale grouping (default: 256)."
-        ),
-    )
-    parser.add_argument(
-        "--mxfp8-bucket-size",
-        type=int,
-        default=DEFAULT_MXFP8_BUCKET_SIZE,
-        help="Coordinates sharing an MXFP8 scale (default: 32).",
-    )
+    parser.add_argument("--bucket-size", type=int, default=DEFAULT_BUCKET_SIZE)
     parser.add_argument("--seed", type=int, default=6)
+    parser.add_argument("--trials", type=int, default=None)
+    parser.add_argument("--base-trials", type=int, default=DEFAULT_BASE_TRIALS)
+    parser.add_argument("--trial-divisor", type=int, default=DEFAULT_TRIAL_DIVISOR)
     parser.add_argument(
-        "--ntrial",
-        "--trials",
-        dest="ntrial",
+        "--bit-sweep",
+        action="store_true",
+        help="Fix n and sweep communication bits instead of sweeping n over schedules.",
+    )
+    parser.add_argument(
+        "--bit-sweep-n",
         type=int,
-        default=DEFAULT_NTRIAL,
-        help="Number of stochastic quantization reruns on the single fixed input dataset.",
+        default=DEFAULT_BITSWEEP_N,
+        help="Fixed n used with --bit-sweep.",
+    )
+    parser.add_argument(
+        "--bit-sweep-min-bits",
+        type=float,
+        default=DEFAULT_BITSWEEP_MIN_BITS,
+        help="First communication bit value used with --bit-sweep.",
+    )
+    parser.add_argument(
+        "--bit-sweep-max-bits",
+        type=float,
+        default=DEFAULT_BITSWEEP_MAX_BITS,
+        help="Last communication bit value used with --bit-sweep.",
+    )
+    parser.add_argument(
+        "--bit-sweep-step",
+        type=float,
+        default=DEFAULT_BITSWEEP_STEP,
+        help="Communication bit increment used with --bit-sweep.",
+    )
+    parser.add_argument(
+        "--schedules",
+        nargs="+",
+        choices=tuple(SCHEDULES),
+        default=list(SCHEDULES),
     )
     parser.add_argument(
         "--quantizers",
@@ -337,6 +402,11 @@ def build_parser() -> argparse.ArgumentParser:
         nargs="+",
         choices=METHOD_CHOICES,
         default=DEFAULT_METHODS,
+    )
+    parser.add_argument(
+        "--same-bitrate",
+        action="store_true",
+        help="Run the legacy same-bitrate simulation instead of the DynamiQ experiment.",
     )
     parser.add_argument(
         "--dynamiq-bits",
@@ -395,7 +465,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--dynamic-correlated-scale-rounding",
         choices=SCALE_ROUNDING_MODES,
         default="exact",
-        help="Scale rounding for dynamic_correlated and its hierarchical variants.",
+        help="Scale rounding for dynamic_correlated.",
     )
     parser.add_argument(
         "--butterfly-scale-rounding",
@@ -404,18 +474,32 @@ def build_parser() -> argparse.ArgumentParser:
         help="Scale rounding for butterfly.",
     )
     parser.add_argument(
-        "--progress-log",
-        type=Path,
-        default=DEFAULT_PROGRESS_LOG,
-        help=(
-            "CSV file updated as the simulation progresses with biased error "
-            "computed after each completed trial-to-date."
-        ),
+        "--no-progress",
+        action="store_true",
+        help="Disable the workload progress bar.",
+    )
+    parser.add_argument(
+        "--progress-interval",
+        type=float,
+        default=0.25,
+        help="Minimum seconds between progress bar refreshes.",
     )
     parser.add_argument("--output", type=Path, default=None)
     return parser
 
 
+def iter_bit_sweep_values(min_bits: float, max_bits: float, step: float) -> list[float]:
+    if step <= 0.0:
+        raise ValueError("--bit-sweep-step must be positive.")
+    if max_bits < min_bits:
+        raise ValueError("--bit-sweep-max-bits must be at least --bit-sweep-min-bits.")
+
+    values: list[float] = []
+    current = min_bits
+    while current <= max_bits + (step * 1e-9):
+        values.append(round(current, 10))
+        current += step
+    return values
 
 
 def iter_world_sizes(min_log_n: int, max_log_n: int) -> list[int]:
@@ -427,6 +511,123 @@ def iter_world_sizes(min_log_n: int, max_log_n: int) -> list[int]:
     return [1 << log_n for log_n in range(min_log_n, max_log_n + 1)]
 
 
+def build_simulation_points(
+    args: argparse.Namespace,
+) -> list[tuple[int, LevelSchedule, float, int, int]]:
+    if args.bit_sweep:
+        n = args.bit_sweep_n
+        if n <= 0:
+            raise ValueError("--bit-sweep-n must be positive.")
+
+        schedule = LevelSchedule(
+            name="bitsweep",
+            description=f"fixed n={n}; communication bits sweep",
+            bit_equiv_fn=lambda _: args.bit_sweep_min_bits,
+        )
+        num_trials = trial_count_for_n(n, args.trials, args.base_trials, args.trial_divisor)
+        return [
+            (n, schedule, bit_equiv, bits_to_levels(bit_equiv), num_trials)
+            for bit_equiv in iter_bit_sweep_values(
+                args.bit_sweep_min_bits,
+                args.bit_sweep_max_bits,
+                args.bit_sweep_step,
+            )
+        ]
+
+    points: list[tuple[int, LevelSchedule, float, int, int]] = []
+    schedule_list = [SCHEDULES[name] for name in args.schedules]
+    for n in iter_world_sizes(args.min_log_n, args.max_log_n):
+        num_trials = trial_count_for_n(n, args.trials, args.base_trials, args.trial_divisor)
+        for schedule in schedule_list:
+            bit_equiv = schedule.bit_equiv(n)
+            points.append((n, schedule, bit_equiv, schedule.levels(n), num_trials))
+    return points
+
+
+def supported_method_count(quantizer: str, requested_methods: list[str]) -> int:
+    return sum(1 for method in requested_methods if method in QUANTIZER_METHODS[quantizer])
+
+
+def estimate_same_bitrate_workload(args: argparse.Namespace) -> int:
+    requested_methods = list(args.methods)
+    requested_quantizers = list(args.quantizers)
+    total_units = 0
+
+    for _, _, _, _, num_trials in build_simulation_points(args):
+        method_units = sum(
+            supported_method_count(quantizer, requested_methods)
+            for quantizer in requested_quantizers
+        )
+        # One unit samples/prepares the trial data; each supported method adds one
+        # simulation unit.
+        total_units += num_trials * (1 + method_units)
+
+    return total_units
+
+
+def estimate_dynamiq_workload_for_n(args: argparse.Namespace, n: int) -> int:
+    requested_methods = list(args.methods)
+    requested_quantizers = list(args.quantizers)
+    target_bits_count = len(args.dynamiq_bits)
+    num_batches = len(iter_chunk_batches(args.num_chunks, args.chunk_batch_size))
+    num_trials = trial_count_for_n(
+        n,
+        args.trials,
+        args.base_trials,
+        args.trial_divisor,
+    )
+
+    dynamiq_quantizers = [
+        quantizer for quantizer in requested_quantizers if quantizer in {"AEE", "MEE"}
+    ]
+    dynamiq_methods = [
+        method
+        for method in requested_methods
+        if method in {"dynamic_range", "dynamic_correlated", "butterfly"}
+    ]
+    dynamiq_method_units = sum(
+        1
+        for quantizer in dynamiq_quantizers
+        for method in dynamiq_methods
+        if method in QUANTIZER_METHODS[quantizer]
+    )
+    mxfp8_method_units = (
+        supported_method_count("MXFP8", requested_methods)
+        if "MXFP8" in requested_quantizers
+        else 0
+    )
+    thc_method_units = (
+        supported_method_count("THC", requested_methods)
+        if "THC" in requested_quantizers
+        else 0
+    )
+
+    first_pass_units = 1
+    second_pass_setup_units = 1
+    per_batch_units = (
+        first_pass_units
+        + second_pass_setup_units
+        + mxfp8_method_units
+        + target_bits_count
+        * (
+            thc_method_units
+            + dynamiq_method_units * len(DYNAMIQ_ALLOWED_BITS)
+        )
+    )
+    return num_trials * num_batches * per_batch_units
+
+
+def estimate_dynamiq_workload(args: argparse.Namespace) -> int:
+    return sum(
+        estimate_dynamiq_workload_for_n(args, n)
+        for n in iter_world_sizes(args.min_log_n, args.max_log_n)
+    )
+
+
+def estimate_workload(args: argparse.Namespace) -> int:
+    if args.same_bitrate:
+        return estimate_same_bitrate_workload(args)
+    return estimate_dynamiq_workload(args)
 
 
 def interpolate_mee_error_rate(bit_equiv: float) -> float:
@@ -462,7 +663,8 @@ def symmetric_max_from_bits(bits: int) -> int:
 
 
 def qsgd_value_bits(communication_bits: float, n: int) -> int:
-    raw_bits = int(communication_bits)
+    raw_bits = math.ceil(math.log2((2.0**communication_bits) / (n ** 0.5)))
+    raw_bits = max(3, raw_bits)
     return raw_bits
 
 
@@ -478,7 +680,6 @@ def build_saturating_quantization_config(
     bucket_size: int,
     value_bits_override: int | None = None,
 ) -> SaturatingQuantizationConfig:
-    value_bits_override = None # override it!!!
     accumulator_levels = bits_to_levels(bit_equiv)
     accumulator_max = symmetric_max_from_levels(accumulator_levels)
     value_bits = (
@@ -655,38 +856,6 @@ def sample_dynamiq_chunk_batch(
     data = standard.astype(FLOAT_DTYPE, copy=False)
     data *= scales[start:end, None, None]
     return data
-
-
-def sample_fixed_dynamiq_chunk_batch(
-    seed: int,
-    n: int,
-    bucket_size: int,
-    start: int,
-    end: int,
-    scales: np.ndarray,
-) -> np.ndarray:
-    # The data trial index is deliberately fixed at zero. Stochastic
-    # quantization trials vary their own RNG seeds, but this input batch does not.
-    return sample_dynamiq_chunk_batch(seed, n, bucket_size, 0, start, end, scales)
-
-
-def regroup_gradient_chunks(data: np.ndarray, bucket_size: int) -> np.ndarray:
-    """Regroup one gradient batch without changing its coordinate order."""
-    if data.ndim != 3:
-        raise ValueError("Chunked gradient data must have shape (chunks, workers, coordinates).")
-    if bucket_size <= 0:
-        raise ValueError("bucket_size must be positive.")
-
-    source_chunks, n, source_bucket_size = data.shape
-    gradient_length = source_chunks * source_bucket_size
-    if gradient_length % bucket_size != 0:
-        raise ValueError(
-            f"Cannot regroup {gradient_length} coordinates into buckets of {bucket_size}."
-        )
-
-    flat_by_worker = data.transpose(1, 0, 2).reshape(n, gradient_length)
-    target_chunks = gradient_length // bucket_size
-    return flat_by_worker.reshape(n, target_chunks, bucket_size).transpose(1, 0, 2)
 
 
 def count_descending_at_least(descending_values: np.ndarray, threshold: float) -> int:
@@ -927,53 +1096,6 @@ def maybe_round_dynamic_scale(
     raise ValueError(f"Unsupported scale rounding mode: {scale_rounding}")
 
 
-def round_to_bfloat16(
-    values: np.ndarray | np.longdouble | float,
-) -> np.ndarray | np.longdouble:
-    """Round through IEEE BF16 using round-to-nearest, ties-to-even."""
-    array = np.asarray(values, dtype=np.float32)
-    bits = array.view(np.uint32)
-    rounding_bias = np.uint32(0x7FFF) + ((bits >> np.uint32(16)) & np.uint32(1))
-    rounded_bits = (bits + rounding_bias) & np.uint32(0xFFFF0000)
-    rounded = rounded_bits.view(np.float32)
-
-    # Preserve infinities and NaNs instead of applying the integer rounding path.
-    exponent_mask = np.uint32(0x7F800000)
-    special = (bits & exponent_mask) == exponent_mask
-    rounded = np.where(special, array, rounded).astype(FLOAT_DTYPE, copy=False)
-    return rounded[()] if rounded.ndim == 0 else rounded
-
-
-def quantize_hierarchical_bucket_scales(
-    bucket_scales: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Encode 16 nonnegative bucket scales using UINT8 codes and one BF16 unit."""
-    if bucket_scales.ndim == 0 or bucket_scales.shape[-1] != 16:
-        raise ValueError("Hierarchical scale quantization requires groups of 16 scales.")
-
-    scales_bf16 = np.asarray(
-        round_to_bfloat16(np.maximum(bucket_scales, FLOAT_DTYPE(0.0))),
-        dtype=FLOAT_DTYPE,
-    )
-    super_scale = np.max(scales_bf16, axis=-1, keepdims=True)
-    super_scale_unit = np.asarray(
-        round_to_bfloat16(super_scale / FLOAT_DTYPE(255.0)),
-        dtype=FLOAT_DTYPE,
-    )
-
-    normalized_codes = np.divide(
-        scales_bf16 * FLOAT_DTYPE(255.0),
-        super_scale,
-        out=np.zeros_like(scales_bf16),
-        where=super_scale > FLOAT_DTYPE(0.0),
-    )
-    scale_codes = np.clip(np.ceil(normalized_codes), 1, 255).astype(np.uint8)
-    reconstructed_scales = (
-        scale_codes.astype(FLOAT_DTYPE, copy=False) * super_scale_unit
-    )
-    return reconstructed_scales, scale_codes, super_scale_unit
-
-
 def quantize_rows_with_rowwise_scale(
     rows: np.ndarray,
     lookup_table: LookupTable,
@@ -1009,6 +1131,14 @@ def stochastic_round_to_symmetric_range(
     rounded = np.where(rng.random(clipped.shape) < probs, upper, lower)
     return np.clip(rounded, -max_value, max_value).astype(np.int64, copy=False)
 
+
+def quantize_qsgd_values(
+    data: np.ndarray,
+    config: SaturatingQuantizationConfig,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    normalized = data / config.value_scale
+    return stochastic_round_to_symmetric_range(normalized, config.value_max, rng)
 
 
 def quantize_values_with_scale(
@@ -1169,6 +1299,39 @@ def subtract_bucket_mean(data: np.ndarray) -> tuple[np.ndarray, FLOAT_DTYPE]:
     return centered_data, summed_bucket_mean
 
 
+def simulate_fixed_range_downsampling(
+    data: np.ndarray,
+    lookup_table: LookupTable,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    n, bucket_size = data.shape
+    input_scale = FLOAT_DTYPE(INPUT_ABS_MAX) / lookup_table.hard_range_max
+    normalized_inputs = data / input_scale
+    quantized_inputs, _ = stochastic_quantize(lookup_table, normalized_inputs, rng)
+
+    ps_bits = np.zeros(bucket_size, dtype=np.int64)
+    downsampling_pow = 0
+
+    for step_idx in range(n):
+        decoded_state = decode_state(lookup_table, ps_bits)
+        prefix_sum = decoded_state + quantized_inputs[step_idx] / FLOAT_DTYPE(2.0**downsampling_pow)
+
+        quantized_prefix, indices = stochastic_quantize(lookup_table, prefix_sum, rng)
+        hit_edge = (indices == 0) | (indices == lookup_table.values.size - 1)
+        hard_overflow = (prefix_sum >= lookup_table.rounding_max) | (
+            prefix_sum <= -lookup_table.rounding_max
+        )
+
+        if np.any(hit_edge | hard_overflow):
+            downsampling_pow += 1
+            prefix_before_rescale = np.where(hit_edge, quantized_prefix, prefix_sum)
+            prefix_sum = prefix_before_rescale / FLOAT_DTYPE(2.0)
+            _, indices = stochastic_quantize(lookup_table, prefix_sum, rng)
+
+        ps_bits = indices - lookup_table.zero_index
+
+    return decode_state(lookup_table, ps_bits) * FLOAT_DTYPE(2.0**downsampling_pow) * input_scale
+
 
 def simulate_dynamic_downsampling(
     data: np.ndarray,
@@ -1247,202 +1410,6 @@ def simulate_dynamic_downsampling_chunks(
         scale = np.where(active[:, None], next_scale, scale)
 
     return decode_state(lookup_table, ps_bits) * scale + data[:, n - 1, :]
-
-
-def simulate_dynamic_correlated_hierarchical_superbuckets(
-    data: np.ndarray,
-    lookup_table: LookupTable,
-    rng: np.random.Generator,
-    bucket_size: int,
-    scale_rounding: str = "exact",
-) -> np.ndarray:
-    """Simulate correlated DynamiQ with hierarchical BF16/UINT8 scales."""
-    num_superbuckets, n, super_bucket_size = data.shape
-    if bucket_size <= 0 or super_bucket_size % bucket_size != 0:
-        raise ValueError("The hierarchical super-bucket must contain whole buckets.")
-
-    buckets_per_superbucket = super_bucket_size // bucket_size
-    if buckets_per_superbucket != 16:
-        raise ValueError("Hierarchical quantization requires 16 buckets per super-bucket.")
-    bucket_data = data.reshape(
-        num_superbuckets,
-        n,
-        buckets_per_superbucket,
-        bucket_size,
-    )
-    ps_bits = np.zeros(
-        (num_superbuckets, buckets_per_superbucket, bucket_size),
-        dtype=np.int64,
-    )
-    reconstructed_scales = np.zeros(
-        (num_superbuckets, buckets_per_superbucket),
-        dtype=FLOAT_DTYPE,
-    )
-    correlated_randoms = correlated_uniforms_chunks(
-        rng,
-        num_superbuckets * buckets_per_superbucket,
-        bucket_size,
-        n,
-    ).reshape(
-        num_superbuckets,
-        buckets_per_superbucket,
-        bucket_size,
-        n,
-    )
-
-    for step_idx in range(n - 1):
-        decoded_sum = (
-            decode_state(lookup_table, ps_bits) * reconstructed_scales[:, :, None]
-            + bucket_data[:, step_idx, :, :]
-        )
-        max_abs = np.max(np.abs(decoded_sum), axis=-1)
-        bucket_scales = maybe_round_dynamic_scale(
-            max_abs / lookup_table.hard_range_max,
-            scale_rounding,
-        )
-        reconstructed_scales, _, _ = quantize_hierarchical_bucket_scales(
-            bucket_scales
-        )
-        safe_scales = np.where(
-            reconstructed_scales > FLOAT_DTYPE(0.0),
-            reconstructed_scales,
-            FLOAT_DTYPE(1.0),
-        )
-        _, indices = stochastic_quantize(
-            lookup_table,
-            np.divide(
-                decoded_sum,
-                safe_scales[:, :, None],
-                out=np.zeros_like(decoded_sum),
-                where=safe_scales[:, :, None] > FLOAT_DTYPE(0.0),
-            ),
-            rng,
-            random_values=correlated_randoms[:, :, :, step_idx],
-        )
-        ps_bits = indices - lookup_table.zero_index
-
-    estimate = (
-        decode_state(lookup_table, ps_bits) * reconstructed_scales[:, :, None]
-        + bucket_data[:, n - 1, :, :]
-    )
-    return estimate.reshape(num_superbuckets, super_bucket_size)
-
-
-def quantize_hierarchical_butterfly_rows(
-    rows: np.ndarray,
-    lookup_table: LookupTable,
-    rng: np.random.Generator,
-    random_values: np.ndarray,
-    scale_rounding: str = "exact",
-) -> np.ndarray:
-    """Quantize rows whose final two dimensions are the 16 child buckets."""
-    if rows.shape[-2] != 16:
-        raise ValueError("Hierarchical quantization requires 16 buckets per super-bucket.")
-    if random_values.shape != rows.shape:
-        raise ValueError("Butterfly correlated random values must match the input rows.")
-
-    max_abs = np.max(np.abs(rows), axis=-1)
-    bucket_scales = maybe_round_dynamic_scale(
-        max_abs / lookup_table.hard_range_max,
-        scale_rounding,
-    )
-    reconstructed_scales, _, _ = quantize_hierarchical_bucket_scales(bucket_scales)
-    safe_scales = np.where(
-        reconstructed_scales > FLOAT_DTYPE(0.0),
-        reconstructed_scales,
-        FLOAT_DTYPE(1.0),
-    )
-    _, indices = stochastic_quantize(
-        lookup_table,
-        np.divide(
-            rows,
-            safe_scales[..., None],
-            out=np.zeros_like(rows),
-            where=safe_scales[..., None] > FLOAT_DTYPE(0.0),
-        ),
-        rng,
-        random_values=random_values,
-    )
-    quantized = lookup_table.values[indices] * reconstructed_scales[..., None]
-    return np.where(
-        (max_abs >= FLOAT_DTYPE(EPS))[..., None],
-        quantized,
-        FLOAT_DTYPE(0.0),
-    )
-
-
-def simulate_dynamic_correlated_hierarchical_butterfly_superbuckets(
-    data: np.ndarray,
-    lookup_table: LookupTable,
-    rng: np.random.Generator,
-    bucket_size: int,
-    scale_rounding: str = "exact",
-) -> np.ndarray:
-    """Simulate Butterfly DynamiQ with correlated values and hierarchical scales."""
-    num_superbuckets, n, super_bucket_size = data.shape
-    if bucket_size <= 0 or super_bucket_size % bucket_size != 0:
-        raise ValueError("The hierarchical super-bucket must contain whole buckets.")
-
-    buckets_per_superbucket = super_bucket_size // bucket_size
-    if buckets_per_superbucket != 16:
-        raise ValueError("Hierarchical quantization requires 16 buckets per super-bucket.")
-
-    current = data.reshape(
-        num_superbuckets,
-        n,
-        buckets_per_superbucket,
-        bucket_size,
-    ).copy()
-    representative_workers = np.arange(n, dtype=np.int64)
-    correlated_randoms = correlated_uniforms_chunks(
-        rng,
-        num_superbuckets * buckets_per_superbucket,
-        bucket_size,
-        n,
-    ).reshape(
-        num_superbuckets,
-        buckets_per_superbucket,
-        bucket_size,
-        n,
-    )
-
-    while current.shape[1] > 1:
-        pair_count = current.shape[1] // 2
-        left = current[:, 0 : 2 * pair_count : 2, :, :]
-        right = current[:, 1 : 2 * pair_count : 2, :, :]
-        left_workers = representative_workers[0 : 2 * pair_count : 2]
-        left_randoms = np.moveaxis(
-            correlated_randoms[..., left_workers],
-            -1,
-            1,
-        )
-        reduced = quantize_hierarchical_butterfly_rows(
-            left,
-            lookup_table,
-            rng,
-            left_randoms,
-            scale_rounding=scale_rounding,
-        ) + right
-        reduced_workers = representative_workers[1 : 2 * pair_count : 2]
-
-        if current.shape[1] % 2 == 1:
-            current = np.concatenate((reduced, current[:, -1:, :, :]), axis=1)
-            representative_workers = np.concatenate(
-                (reduced_workers, representative_workers[-1:])
-            )
-        else:
-            current = reduced
-            representative_workers = reduced_workers
-
-    final_randoms = correlated_randoms[..., representative_workers[0]]
-    estimate = quantize_hierarchical_butterfly_rows(
-        current[:, 0, :, :],
-        lookup_table,
-        rng,
-        final_randoms,
-        scale_rounding=scale_rounding,
-    )
-    return estimate.reshape(num_superbuckets, super_bucket_size)
 
 
 def simulate_butterfly_dynamic_range(
@@ -1540,7 +1507,7 @@ def mxfp8_e4m3_chunk_scale(data: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     max_abs = np.max(np.abs(data), axis=(1, 2), keepdims=True)
     active = max_abs[:, 0, 0] >= FLOAT_DTYPE(EPS)
     safe_scale = np.zeros_like(max_abs, dtype=FLOAT_DTYPE)
-    safe_scale[active] = MXFP8_E4M3_MAX / (FLOAT_DTYPE(data.shape[1]) * max_abs[active]) * 5
+    safe_scale[active] = MXFP8_E4M3_MAX / (FLOAT_DTYPE(data.shape[1]) * max_abs[active]) #  * 5 #Wenchen: To check
     return safe_scale, active
 
 
@@ -1601,6 +1568,23 @@ def simulate_mxfp8_e4m3_aggregation_chunks(
     estimate[active] = partial_sum[active] / safe_scale[active, 0, :]
     return estimate
 
+
+def simulate_qsgd_saturated(
+    data: np.ndarray,
+    config: SaturatingQuantizationConfig,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    quantized_values = quantize_qsgd_values(data, config, rng)
+    partial_sum = np.zeros(data.shape[1], dtype=np.int64)
+
+    for step_idx in range(data.shape[0]):
+        partial_sum = np.clip(
+            partial_sum + quantized_values[step_idx],
+            -config.accumulator_max,
+            config.accumulator_max,
+        )
+
+    return partial_sum.astype(FLOAT_DTYPE) * config.value_scale
 
 
 def simulate_thc_saturated(
@@ -1762,6 +1746,31 @@ def simulate_thc_saturated_chunks(
     return recovered[:, : data.shape[2]] * FLOAT_DTYPE(quantization_scale)
 
 
+def compute_nmse(
+    reference_sum: np.ndarray,
+    estimate: np.ndarray,
+    input_energy: FLOAT_DTYPE,
+) -> float:
+    error = reference_sum - estimate
+    return float(np.sum((error * error), dtype=FLOAT_DTYPE) / input_energy)
+
+
+def compute_vnmse(
+    reference_sum: np.ndarray,
+    estimate: np.ndarray,
+    reference_energy: FLOAT_DTYPE,
+) -> float:
+    error = reference_sum - estimate
+    return float(np.sum((error * error), dtype=FLOAT_DTYPE) / reference_energy)
+
+
+def compute_biased_error(reference_sum: np.ndarray, estimate: np.ndarray) -> float:
+    error = reference_sum - estimate
+    error_sum = np.sum(error, dtype=FLOAT_DTYPE)
+    estimate_norm = np.sqrt(np.sum(estimate * estimate, dtype=FLOAT_DTYPE))
+    return float(np.abs(error_sum) / (estimate_norm + FLOAT_DTYPE(EPS)))
+
+
 def reduce_strategy_for_methods(quantizer: str, methods: list[str]) -> str | None:
     if quantizer == "MXFP8":
         selected = {
@@ -1807,78 +1816,269 @@ def dynamiq_input_distribution_description(args: argparse.Namespace) -> str:
             f"log_norm_weights={DOUBLE_LOGNORMAL_WEIGHTS}; "
             f"log_norm_means={DOUBLE_LOGNORMAL_LOG_NORM_MEANS}; "
             f"log_norm_variances={DOUBLE_LOGNORMAL_LOG_NORM_VARIANCES}; "
-            f"scale_dimension={args.dynamiq_bucket_size}"
+            f"scale_dimension={args.bucket_size}"
         )
     return f"input_distribution={args.input_distribution}"
 
 
-PROGRESS_LOG_FIELDNAMES = [
-    "n",
-    "input_distribution",
-    "target_bits",
-    "dynamiq_payload_bits",
-    "trial_idx",
-    "trials_to_date",
-    "quantizer",
-    "method",
-    "prefix_diff_l2_norm",
-    "method_biased_error",
-]
+def build_same_bitrate_records(
+    args: argparse.Namespace,
+    emit_records: bool = False,
+    progress: WorkloadProgress | None = None,
+) -> list[dict[str, object]]:
+    records: list[dict[str, object]] = []
+    requested_methods = list(args.methods)
+    requested_quantizers = list(args.quantizers)
+
+    if not any(
+        QUANTIZER_METHODS[quantizer].intersection(requested_methods)
+        for quantizer in requested_quantizers
+    ):
+        raise ValueError("No valid quantizer/method combinations were requested.")
+
+    for n, schedule, bit_equiv, levels, num_trials in build_simulation_points(args):
+        specs: list[SimulationSpec] = []
+        for quantizer in requested_quantizers:
+            if not QUANTIZER_METHODS[quantizer].intersection(requested_methods):
+                continue
+
+            if quantizer in {"QSGD", "THC"}:
+                quantizer_bit_equiv = bit_equiv if args.bit_sweep else bit_equiv + 0.5
+                quantizer_levels = bits_to_levels(quantizer_bit_equiv)
+                specs.append(
+                    SimulationSpec(
+                        schedule=schedule,
+                        quantizer=quantizer,
+                        bit_equiv=quantizer_bit_equiv,
+                        levels=quantizer_levels,
+                        saturating_config=build_saturating_quantization_config(
+                            quantizer_bit_equiv,
+                            n,
+                            args.bucket_size,
+                            value_bits_override=(
+                                THC_INPUT_VALUE_BITS if quantizer == "THC" else None
+                            ),
+                        ),
+                    )
+                )
+            elif quantizer == "MXFP8":
+                specs.append(
+                    SimulationSpec(
+                        schedule=schedule,
+                        quantizer=quantizer,
+                        bit_equiv=8.0,
+                        levels=0,
+                    )
+                )
+            else:
+                specs.append(
+                    SimulationSpec(
+                        schedule=schedule,
+                        quantizer=quantizer,
+                        bit_equiv=bit_equiv,
+                        levels=levels,
+                        lookup_table=build_lookup_table(
+                            quantizer=quantizer,
+                            levels=levels,
+                            bit_equiv=bit_equiv,
+                        ),
+                    )
+                )
+
+        nmse_accumulators: dict[tuple[str, str, float], dict[str, float]] = {}
+        vnmse_accumulators: dict[tuple[str, str, float], dict[str, float]] = {}
+        biased_error_accumulators: dict[tuple[str, str, float], dict[str, float]] = {}
+        for spec in specs:
+            spec_key = (spec.schedule.name, spec.quantizer, spec.bit_equiv)
+            nmse_accumulators[spec_key] = {
+                method: 0.0
+                for method in requested_methods
+                if method in QUANTIZER_METHODS[spec.quantizer]
+            }
+            vnmse_accumulators[spec_key] = {
+                method: 0.0
+                for method in requested_methods
+                if method in QUANTIZER_METHODS[spec.quantizer]
+            }
+            biased_error_accumulators[spec_key] = {
+                method: 0.0
+                for method in requested_methods
+                if method in QUANTIZER_METHODS[spec.quantizer]
+            }
+
+        for trial_idx in range(num_trials):
+            data_rng = np.random.default_rng(np.random.SeedSequence([args.seed, n, trial_idx, 0]))
+            data = sample_input_data(data_rng, n, args.bucket_size)
+
+            centered_data, summed_bucket_mean = subtract_bucket_mean(data)
+            reference_sum = np.sum(data, axis=0, dtype=FLOAT_DTYPE)
+            input_energy = np.sum(data * data, dtype=FLOAT_DTYPE) + FLOAT_DTYPE(EPS)
+            reference_energy = np.sum(reference_sum * reference_sum, dtype=FLOAT_DTYPE) + FLOAT_DTYPE(EPS)
+            if progress is not None:
+                progress.advance(
+                    label=f"same-bitrate n={n} trial={trial_idx + 1}/{num_trials} prepared"
+                )
+
+            for schedule_idx, spec in enumerate(specs):
+                supported_methods = [
+                    method for method in requested_methods if method in QUANTIZER_METHODS[spec.quantizer]
+                ]
+                if not supported_methods:
+                    continue
+
+                child_seeds = np.random.SeedSequence(
+                    [args.seed, n, trial_idx, schedule_idx + 1, spec.levels]
+                ).spawn(len(supported_methods))
+                spec_key = (spec.schedule.name, spec.quantizer, spec.bit_equiv)
+                nmse_metrics = nmse_accumulators[spec_key]
+                vnmse_metrics = vnmse_accumulators[spec_key]
+                biased_error_metrics = biased_error_accumulators[spec_key]
+
+                for method_name, child_seed in zip(supported_methods, child_seeds):
+                    method_rng = np.random.default_rng(child_seed)
+
+                    if method_name == "qsgd_saturated":
+                        estimate = simulate_qsgd_saturated(data, spec.saturating_config, method_rng)
+                    elif method_name == "thc_saturated":
+                        estimate = simulate_thc_saturated(data, spec.saturating_config, method_rng)
+                    elif method_name == "thc_saturated_butterfly":
+                        estimate = simulate_thc_saturated_chunks(
+                            data.reshape(1, n, args.bucket_size),
+                            spec.saturating_config,
+                            method_rng,
+                        )[0]
+                    elif method_name == "mxfp8_e4m3":
+                        estimate = simulate_mxfp8_e4m3_aggregation(
+                            centered_data,
+                            spec.lookup_table,
+                            method_rng,
+                        )
+                        estimate = estimate + summed_bucket_mean
+                    elif method_name == "mxfp8_e4m3_butterfly":
+                        estimate = simulate_mxfp8_e4m3_aggregation_chunks(
+                            centered_data.reshape(1, n, args.bucket_size),
+                            method_rng,
+                        )[0]
+                        estimate = estimate + summed_bucket_mean
+                    else:
+                        lookup_table = spec.lookup_table
+                        if method_name == "fixed_range":
+                            estimate = simulate_fixed_range_downsampling(
+                                centered_data,
+                                lookup_table,
+                                method_rng,
+                            )
+                        elif method_name == "dynamic_range":
+                            estimate = simulate_dynamic_downsampling(
+                                centered_data,
+                                lookup_table,
+                                method_rng,
+                                scale_rounding=args.dynamic_range_scale_rounding,
+                            )
+                        elif method_name == "dynamic_correlated":
+
+                            estimate = simulate_dynamic_downsampling(
+                                centered_data,
+                                lookup_table,
+                                method_rng,
+                                correlated=True,
+                                scale_rounding=args.dynamic_correlated_scale_rounding,
+                            )
+                        else:
+                            estimate = simulate_butterfly_dynamic_range(
+                                centered_data,
+                                lookup_table,
+                                method_rng,
+                                scale_rounding=args.butterfly_scale_rounding,
+                            )
+
+                        estimate = estimate + summed_bucket_mean
+
+                    nmse_metrics[method_name] += compute_nmse(reference_sum, estimate, input_energy)
+                    vnmse_metrics[method_name] += compute_vnmse(
+                        reference_sum,
+                        estimate,
+                        reference_energy,
+                    )
+                    biased_error_metrics[method_name] += compute_biased_error(
+                        reference_sum,
+                        estimate,
+                    )
+                    if progress is not None:
+                        progress.advance(
+                            label=(
+                                f"same-bitrate n={n} trial={trial_idx + 1}/{num_trials} "
+                                f"{spec.quantizer}/{method_name}"
+                            )
+                        )
+
+        for spec in specs:
+            metric_values: dict[str, float | None] = {}
+            spec_key = (spec.schedule.name, spec.quantizer, spec.bit_equiv)
+            for method in requested_methods:
+                if method in QUANTIZER_METHODS[spec.quantizer]:
+                    metric_values[f"{method}_nmse"] = (
+                        nmse_accumulators[spec_key][method] / num_trials
+                    )
+                    metric_values[f"{method}_vnmse"] = (
+                        vnmse_accumulators[spec_key][method] / num_trials
+                    )
+                    metric_values[f"{method}_biased_error"] = (
+                        biased_error_accumulators[spec_key][method] / num_trials
+                    )
+                else:
+                    metric_values[f"{method}_nmse"] = None
+                    metric_values[f"{method}_vnmse"] = None
+                    metric_values[f"{method}_biased_error"] = None
+
+            record = {
+                "n": n,
+                "schedule": spec.schedule.name,
+                "schedule_desc": spec.schedule.description,
+                "quantizer": spec.quantizer,
+                "bit_equiv": round(spec.bit_equiv, 6),
+                "levels": spec.levels,
+                "mee_error_rate": (
+                    None if spec.mee_error_rate is None else round(spec.mee_error_rate, 6)
+                ),
+                "prequant_bits": (
+                    None if spec.saturating_config is None else spec.saturating_config.value_bits
+                ),
+                "prequant_levels": (
+                    None if spec.saturating_config is None else spec.saturating_config.value_levels
+                ),
+                "accumulator_max": (
+                    None if spec.saturating_config is None else spec.saturating_config.accumulator_max
+                ),
+                "hadamard_dim": (
+                    None if spec.saturating_config is None else spec.saturating_config.hadamard_dim
+                ),
+                "dynamic_range_scale_rounding": args.dynamic_range_scale_rounding,
+                "dynamic_correlated_scale_rounding": args.dynamic_correlated_scale_rounding,
+                "butterfly_scale_rounding": args.butterfly_scale_rounding,
+                "mxfp8_reduce_strategy": reduce_strategy_for_methods(
+                    "MXFP8",
+                    requested_methods,
+                ) if spec.quantizer == "MXFP8" else None,
+                "thc_reduce_strategy": reduce_strategy_for_methods(
+                    "THC",
+                    requested_methods,
+                ) if spec.quantizer == "THC" else None,
+                "trials": num_trials,
+                **metric_values,
+            }
+            records.append(record)
+            if emit_records:
+                print_record(record, requested_methods)
+
+    return records
 
 
-def initialize_biased_error_progress_log(output_path: Path | None) -> None:
-    if output_path is None:
-        return
-
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    with output_path.open("w", newline="") as fout:
-        writer = csv.DictWriter(fout, fieldnames=PROGRESS_LOG_FIELDNAMES)
-        writer.writeheader()
-
-
-def dump_biased_error_progress_log(
-    output_path: Path | None,
-    rows: list[dict[str, object]],
-) -> None:
-    if output_path is None or not rows:
-        return
-
-    with output_path.open("a", newline="") as fout:
-        writer = csv.DictWriter(fout, fieldnames=PROGRESS_LOG_FIELDNAMES)
-        writer.writerows(rows)
-
-
-def vector_l2_norm(values: np.ndarray) -> float:
-    return float(np.sqrt(np.sum(values * values, dtype=FLOAT_DTYPE)))
-
-
-def print_biased_error_progress(
-    target_bits: float,
-    trial_idx: int,
-    ntrial: int,
-    method_name: str,
-    work_done: int,
-    total_work: int,
-) -> None:
-    bar_width = 28
-    fraction = 0.0 if total_work <= 0 else min(1.0, work_done / total_work)
-    filled = int(fraction * bar_width)
-    bar = "#" * filled + "-" * (bar_width - filled)
-    print(
-        "\r"
-        f"bits={target_bits:<7.3f} "
-        f"trial={trial_idx + 1:>4d}/{ntrial:<4d} "
-        f"method={method_name:<28s} "
-        f"[{bar}] {fraction:6.2%}",
-        end="",
-        flush=True,
-    )
-
-
-def build_fixed_data_biased_error_records_for_n(
+def build_dynamiq_records_for_n(
     args: argparse.Namespace,
     n: int,
     emit_records: bool = False,
+    progress: WorkloadProgress | None = None,
 ) -> list[dict[str, object]]:
     records: list[dict[str, object]] = []
     requested_methods = list(args.methods)
@@ -1888,42 +2088,20 @@ def build_fixed_data_biased_error_records_for_n(
         target_bits: target_bits - args.dynamiq_headroom_bits
         for target_bits in target_bits_values
     }
-    ntrial = int(args.ntrial)
     if n <= 0:
         raise ValueError("N must be positive.")
-    if ntrial <= 0:
-        raise ValueError("--ntrial must be positive.")
 
     num_chunks = args.num_chunks
-    dynamiq_bucket_size = int(args.dynamiq_bucket_size)
-    dynamiq_super_bucket_size = int(args.dynamiq_super_bucket_size)
-    mxfp8_bucket_size = int(args.mxfp8_bucket_size)
-    if dynamiq_bucket_size <= 0:
-        raise ValueError("--dynamiq-bucket-size must be positive.")
-    if dynamiq_super_bucket_size <= 0:
-        raise ValueError("--dynamiq-super-bucket-size must be positive.")
-    if mxfp8_bucket_size <= 0:
-        raise ValueError("--mxfp8-bucket-size must be positive.")
-
-    gradient_length = num_chunks * dynamiq_bucket_size
     batches = iter_chunk_batches(num_chunks, args.chunk_batch_size)
+    num_trials = trial_count_for_n(n, args.trials, args.base_trials, args.trial_divisor)
 
+    dynamiq_quantizers = [
+        quantizer for quantizer in requested_quantizers if quantizer in {"AEE", "MEE"}
+    ]
     dynamiq_methods = [
         method
         for method in requested_methods
-        if method
-        in {
-            "dynamic_range",
-            "dynamic_correlated",
-            "dynamic_correlated_hierarchical",
-            "dynamic_correlated_hierarchical_butterfly",
-            "butterfly",
-        }
-    ]
-    dynamiq_quantizers = [
-        quantizer
-        for quantizer in requested_quantizers
-        if quantizer in {"AEE", "MEE"} and dynamiq_methods
+        if method in {"dynamic_range", "dynamic_correlated", "butterfly"}
     ]
     mxfp8_methods = [
         method
@@ -1937,56 +2115,9 @@ def build_fixed_data_biased_error_records_for_n(
     ]
     run_mxfp8 = "MXFP8" in requested_quantizers and bool(mxfp8_methods)
     run_thc = "THC" in requested_quantizers and bool(thc_methods)
-    run_hierarchical = bool(dynamiq_quantizers) and bool(
-        HIERARCHICAL_DYNAMIQ_METHODS.intersection(dynamiq_methods)
-    )
 
     if not dynamiq_quantizers and not run_mxfp8 and not run_thc:
-        raise ValueError("No valid chunked quantizer/method combinations were requested.")
-
-    buckets_per_superbucket = 0
-    num_superbuckets = 0
-    if run_hierarchical:
-        if dynamiq_super_bucket_size % dynamiq_bucket_size != 0:
-            raise ValueError(
-                "--dynamiq-super-bucket-size must be divisible by "
-                "--dynamiq-bucket-size."
-            )
-        buckets_per_superbucket = dynamiq_super_bucket_size // dynamiq_bucket_size
-        if buckets_per_superbucket != 16:
-            raise ValueError(
-                "Hierarchical DynamiQ methods require exactly 16 buckets per "
-                "super-bucket."
-            )
-        if gradient_length % dynamiq_super_bucket_size != 0:
-            raise ValueError(
-                f"The {gradient_length}-coordinate gradient cannot be divided into "
-                f"hierarchical super-buckets of {dynamiq_super_bucket_size}."
-            )
-        num_superbuckets = gradient_length // dynamiq_super_bucket_size
-        for start, end in batches:
-            if start % buckets_per_superbucket != 0 or end % buckets_per_superbucket != 0:
-                raise ValueError(
-                    "--chunk-batch-size must align streamed batches to complete "
-                    f"{dynamiq_super_bucket_size}-coordinate hierarchical super-buckets; "
-                    f"batch [{start}, {end}) is not aligned to {buckets_per_superbucket} "
-                    "DynamiQ buckets."
-                )
-
-    if run_mxfp8:
-        if gradient_length % mxfp8_bucket_size != 0:
-            raise ValueError(
-                f"The {gradient_length}-coordinate gradient cannot be divided into "
-                f"MXFP8 buckets of {mxfp8_bucket_size}."
-            )
-        for start, end in batches:
-            batch_gradient_length = (end - start) * dynamiq_bucket_size
-            if batch_gradient_length % mxfp8_bucket_size != 0:
-                raise ValueError(
-                    "--chunk-batch-size must make every streamed batch divisible by "
-                    f"--mxfp8-bucket-size={mxfp8_bucket_size}; the batch [{start}, {end}) "
-                    f"contains {batch_gradient_length} coordinates."
-                )
+        raise ValueError("No valid DynamiQ quantizer/method combinations were requested.")
 
     for target_bits in target_bits_values:
         dynamiq_payload_bits = dynamiq_payload_bits_by_target[target_bits]
@@ -2008,19 +2139,6 @@ def build_fixed_data_biased_error_records_for_n(
                 f"DynamiQ payload bits {dynamiq_payload_bits} produces an odd total "
                 "budget with even bit-widths."
             )
-        if run_hierarchical:
-            raw_hierarchical_budget = dynamiq_payload_bits * num_superbuckets
-            if abs(raw_hierarchical_budget - round(raw_hierarchical_budget)) > 1e-8:
-                raise ValueError(
-                    f"Hierarchical DynamiQ payload bits {dynamiq_payload_bits} "
-                    f"must produce an integer total budget with "
-                    f"num_superbuckets={num_superbuckets}."
-                )
-            if int(round(raw_hierarchical_budget)) % 2 != 0:
-                raise ValueError(
-                    f"Hierarchical DynamiQ payload bits {dynamiq_payload_bits} produces "
-                    "an odd total budget with even bit-widths."
-                )
 
     lookup_tables = {
         quantizer: {
@@ -2037,11 +2155,11 @@ def build_fixed_data_biased_error_records_for_n(
         target_bits: build_saturating_quantization_config(
             target_bits,
             n,
-            dynamiq_bucket_size,
+            args.bucket_size,
             value_bits_override=THC_INPUT_VALUE_BITS,
         )
         for target_bits in target_bits_values
-    } if run_thc else {}
+    }
 
     metric_keys: list[tuple[float, str]] = []
     for target_bits in target_bits_values:
@@ -2051,274 +2169,261 @@ def build_fixed_data_biased_error_records_for_n(
         if run_thc:
             metric_keys.append((target_bits, "THC"))
 
-    supported_methods_by_key: dict[tuple[float, str], list[str]] = {}
-    estimate_prefix_vectors: dict[tuple[float, str, str], np.ndarray] = {}
-    work_items_by_target: dict[float, list[tuple[str, str]]] = {
-        target_bits: [] for target_bits in target_bits_values
-    }
+    nmse_accumulators: dict[tuple[float, str], dict[str, float]] = {}
+    vnmse_accumulators: dict[tuple[float, str], dict[str, float]] = {}
+    biased_error_accumulators: dict[tuple[float, str], dict[str, float]] = {}
     for target_bits, quantizer in metric_keys:
         supported = [
             method for method in requested_methods if method in QUANTIZER_METHODS[quantizer]
         ]
-        supported_methods_by_key[(target_bits, quantizer)] = supported
-        for method in supported:
-            estimate_prefix_vectors[(target_bits, quantizer, method)] = np.zeros(
-                (num_chunks, dynamiq_bucket_size),
-                dtype=FLOAT_DTYPE,
-            )
-            work_items_by_target[target_bits].append((quantizer, method))
+        nmse_accumulators[(target_bits, quantizer)] = {method: 0.0 for method in supported}
+        vnmse_accumulators[(target_bits, quantizer)] = {method: 0.0 for method in supported}
+        biased_error_accumulators[(target_bits, quantizer)] = {
+            method: 0.0 for method in supported
+        }
 
-    print(f"Preparing one fixed input dataset for n = {n}")
-    scale_rng = np.random.default_rng(np.random.SeedSequence([args.seed, n, 0, 811]))
-    scales = sample_dynamiq_scales(
-        scale_rng,
-        num_chunks,
-        dynamiq_bucket_size,
-        args.input_distribution,
-        args.lognormal_center,
-        args.lognormal_sigma,
-    )
-
-    chunk_energies = np.zeros(num_chunks, dtype=np.float64)
-    reference_vector = np.zeros((num_chunks, dynamiq_bucket_size), dtype=FLOAT_DTYPE)
-    thc_allreduced_absmax = FLOAT_DTYPE(0.0)
-
-    for start, end in batches:
-        data = sample_fixed_dynamiq_chunk_batch(
-            args.seed,
-            n,
-            dynamiq_bucket_size,
-            start,
-            end,
-            scales,
-        )
-        chunk_energies[start:end] = np.asarray(
-            np.sum(data * data, axis=(1, 2), dtype=FLOAT_DTYPE),
-            dtype=np.float64,
-        )
-        reference_vector[start:end] = np.sum(data, axis=1, dtype=FLOAT_DTYPE)
-        if run_thc:
-            bucket_means = np.mean(data, axis=2, keepdims=True, dtype=FLOAT_DTYPE)
-            centered_data = data - bucket_means
-            batch_absmax = np.max(np.abs(centered_data), initial=FLOAT_DTYPE(0.0))
-            thc_allreduced_absmax = max(
-                thc_allreduced_absmax,
-                FLOAT_DTYPE(batch_absmax),
-            )
-
-    # THC uses one quantization scale for the full flattened gradient. Its
-    # size-16 blockwise transform implements the intended partial Hadamard
-    # variant (the first layers of a full-gradient Hadamard transform).
-    thc_gradient_length = gradient_length
-    thc_quantization_scale = (
-        compute_thc_quantization_scale(thc_allreduced_absmax, thc_gradient_length)
-        if run_thc
-        else None
-    )
-    allocations = {
-        target_bits: allocate_dynamiq_bits(
-            chunk_energies,
-            dynamiq_payload_bits_by_target[target_bits],
-        )
+    allocation_count_sums = {
+        target_bits: {bits: 0 for bits in DYNAMIQ_ALLOWED_BITS}
         for target_bits in target_bits_values
     }
-    hierarchical_allocations = {}
-    if run_hierarchical:
-        superbucket_energies = np.sum(
-            chunk_energies.reshape(num_superbuckets, buckets_per_superbucket),
-            axis=1,
-            dtype=np.float64,
+    allocation_boundary_sums = {
+        target_bits: {"l816": 0, "l48": 0, "l24": 0}
+        for target_bits in target_bits_values
+    }
+    allocation_mode_counts = {
+        target_bits: {"full": 0, "reduced_no_16": 0}
+        for target_bits in target_bits_values
+    }
+
+    if progress is None:
+        print(f"Starting experiments for n = {n}")
+
+    for trial_idx in range(num_trials):
+        if progress is None:
+            print("trial_idx", trial_idx, "of", num_trials, "for n =", n)
+        scale_rng = np.random.default_rng(np.random.SeedSequence([args.seed, n, trial_idx, 811]))
+        scales = sample_dynamiq_scales(
+            scale_rng,
+            num_chunks,
+            args.bucket_size,
+            args.input_distribution,
+            args.lognormal_center,
+            args.lognormal_sigma,
         )
-        hierarchical_allocations = {
+        chunk_energies = np.zeros(num_chunks, dtype=np.float64)
+        reference_sums = np.zeros((num_chunks, args.bucket_size), dtype=FLOAT_DTYPE)
+        thc_allreduced_absmax = FLOAT_DTYPE(0.0)
+
+        for start, end in batches:
+            data = sample_dynamiq_chunk_batch(
+                args.seed,
+                n,
+                args.bucket_size,
+                trial_idx,
+                start,
+                end,
+                scales,
+            )
+            chunk_energies[start:end] = np.asarray(
+                np.sum(data * data, axis=(1, 2), dtype=FLOAT_DTYPE),
+                dtype=np.float64,
+            )
+            reference_sums[start:end] = np.sum(data, axis=1, dtype=FLOAT_DTYPE)
+            if run_thc:
+                bucket_means = np.mean(data, axis=2, keepdims=True, dtype=FLOAT_DTYPE)
+                centered_data = data - bucket_means
+                batch_absmax = np.max(np.abs(centered_data), initial=FLOAT_DTYPE(0.0))
+                thc_allreduced_absmax = max(
+                    thc_allreduced_absmax,
+                    FLOAT_DTYPE(batch_absmax),
+                )
+            if progress is not None:
+                progress.advance(
+                    label=(
+                        f"n={n} trial={trial_idx + 1}/{num_trials} "
+                        f"scan chunks {end}/{num_chunks}"
+                    )
+                )
+
+        input_energy = FLOAT_DTYPE(np.sum(chunk_energies, dtype=np.float64)) + FLOAT_DTYPE(EPS)
+        reference_energy = np.sum(reference_sums * reference_sums, dtype=FLOAT_DTYPE) + FLOAT_DTYPE(EPS)
+        thc_gradient_length = num_chunks * args.bucket_size
+        thc_quantization_scale = (
+            compute_thc_quantization_scale(thc_allreduced_absmax, thc_gradient_length)
+            if run_thc
+            else None
+        )
+        allocations = {
             target_bits: allocate_dynamiq_bits(
-                superbucket_energies,
+                chunk_energies,
                 dynamiq_payload_bits_by_target[target_bits],
             )
             for target_bits in target_bits_values
         }
 
-    print(
-        "Running stochastic quantization reruns on the fixed data "
-        f"(ntrial={ntrial}, num_chunks={num_chunks})"
-    )
-    for target_idx, target_bits in enumerate(target_bits_values):
-        allocation = allocations[target_bits]
-        work_items = work_items_by_target[target_bits]
-        total_work = ntrial * len(batches) * len(work_items)
-        work_done = 0
-        for stochastic_trial_idx in range(ntrial):
-            for start, end in batches:
-                data = sample_fixed_dynamiq_chunk_batch(
-                    args.seed,
-                    n,
-                    dynamiq_bucket_size,
-                    start,
-                    end,
-                    scales,
+        for target_bits, allocation in allocations.items():
+            for bits, count in allocation.counts_by_bit.items():
+                allocation_count_sums[target_bits][bits] += count
+            allocation_boundary_sums[target_bits]["l816"] += allocation.l816
+            allocation_boundary_sums[target_bits]["l48"] += allocation.l48
+            allocation_boundary_sums[target_bits]["l24"] += allocation.l24
+            allocation_mode_counts[target_bits][allocation.mode] += 1
+
+        trial_error_sums: dict[tuple[float, str, str], FLOAT_DTYPE] = {}
+        trial_bias_sums: dict[tuple[float, str, str], FLOAT_DTYPE] = {}
+        trial_estimate_energy_sums: dict[tuple[float, str, str], FLOAT_DTYPE] = {}
+        for target_bits, quantizer in metric_keys:
+            for method in nmse_accumulators[(target_bits, quantizer)]:
+                key = (target_bits, quantizer, method)
+                trial_error_sums[key] = FLOAT_DTYPE(0.0)
+                trial_bias_sums[key] = FLOAT_DTYPE(0.0)
+                trial_estimate_energy_sums[key] = FLOAT_DTYPE(0.0)
+
+        for start, end in batches:
+            data = sample_dynamiq_chunk_batch(
+                args.seed,
+                n,
+                args.bucket_size,
+                trial_idx,
+                start,
+                end,
+                scales,
+            )
+
+            bucket_means = np.mean(data, axis=2, keepdims=True, dtype=FLOAT_DTYPE)
+            centered_data = data - bucket_means
+            summed_bucket_means = np.sum(bucket_means, axis=1, dtype=FLOAT_DTYPE)
+            batch_reference = reference_sums[start:end]
+            if progress is not None:
+                progress.advance(
+                    label=(
+                        f"n={n} trial={trial_idx + 1}/{num_trials} "
+                        f"prepare chunks {end}/{num_chunks}"
+                    )
                 )
-                dynamiq_bucket_means = np.mean(
-                    data,
-                    axis=2,
-                    keepdims=True,
-                    dtype=FLOAT_DTYPE,
-                )
-                dynamiq_centered_data = data - dynamiq_bucket_means
-                dynamiq_summed_bucket_means = np.sum(
-                    dynamiq_bucket_means,
-                    axis=1,
-                    dtype=FLOAT_DTYPE,
-                )
+
+            mxfp8_errors: dict[str, FLOAT_DTYPE] = {}
+            mxfp8_bias_sums: dict[str, FLOAT_DTYPE] = {}
+            mxfp8_estimate_energy_sums: dict[str, FLOAT_DTYPE] = {}
+            if run_mxfp8:
+                for method_idx, method_name in enumerate(mxfp8_methods):
+                    mxfp8_rng = np.random.default_rng(
+                        np.random.SeedSequence(
+                            [args.seed, n, trial_idx, start, method_idx, 901]
+                        )
+                    )
+                    if method_name == "mxfp8_e4m3":
+                        mxfp8_estimate = (
+                            simulate_mxfp8_e4m3_sequential_aggregation_chunks(
+                                centered_data,
+                                mxfp8_rng,
+                            )
+                            + summed_bucket_means
+                        )
+                    else:
+                        mxfp8_estimate = (
+                            simulate_mxfp8_e4m3_aggregation_chunks(centered_data, mxfp8_rng)
+                            + summed_bucket_means
+                        )
+                    mxfp8_errors[method_name] = np.sum(
+                        (batch_reference - mxfp8_estimate) ** 2,
+                        dtype=FLOAT_DTYPE,
+                    )
+                    mxfp8_bias_sums[method_name] = np.sum(
+                        batch_reference - mxfp8_estimate,
+                        dtype=FLOAT_DTYPE,
+                    )
+                    mxfp8_estimate_energy_sums[method_name] = np.sum(
+                        mxfp8_estimate * mxfp8_estimate,
+                        dtype=FLOAT_DTYPE,
+                    )
+                    if progress is not None:
+                        progress.advance(
+                            label=(
+                                f"n={n} trial={trial_idx + 1}/{num_trials} "
+                                f"MXFP8/{method_name} chunks {end}/{num_chunks}"
+                            )
+                        )
+
+            for target_idx, target_bits in enumerate(target_bits_values):
+                allocation = allocations[target_bits]
+                batch_bits = allocation.bits_by_chunk[start:end]
 
                 if run_mxfp8:
-                    mxfp8_data = regroup_gradient_chunks(data, mxfp8_bucket_size)
-                    mxfp8_bucket_means = np.mean(
-                        mxfp8_data,
-                        axis=2,
-                        keepdims=True,
-                        dtype=FLOAT_DTYPE,
-                    )
-                    mxfp8_centered_data = mxfp8_data - mxfp8_bucket_means
-                    mxfp8_summed_bucket_means = np.sum(
-                        mxfp8_bucket_means,
-                        axis=1,
-                        dtype=FLOAT_DTYPE,
-                    )
-                if run_hierarchical:
-                    hierarchical_data = regroup_gradient_chunks(
-                        data,
-                        dynamiq_super_bucket_size,
-                    )
-                    hierarchical_superbucket_means = np.mean(
-                        hierarchical_data,
-                        axis=2,
-                        keepdims=True,
-                        dtype=FLOAT_DTYPE,
-                    )
-                    hierarchical_centered_data = (
-                        hierarchical_data - hierarchical_superbucket_means
-                    )
-                    hierarchical_summed_superbucket_means = np.sum(
-                        hierarchical_superbucket_means,
-                        axis=1,
-                        dtype=FLOAT_DTYPE,
-                    )
-                batch_bits = allocation.bits_by_chunk[start:end]
-                hierarchical_start = start // buckets_per_superbucket if run_hierarchical else 0
-                hierarchical_end = end // buckets_per_superbucket if run_hierarchical else 0
-                hierarchical_batch_bits = (
-                    hierarchical_allocations[target_bits].bits_by_chunk[
-                        hierarchical_start:hierarchical_end
-                    ]
-                    if run_hierarchical
-                    else None
-                )
-                nonhierarchical_method_count = sum(
-                    method not in HIERARCHICAL_DYNAMIQ_METHODS
-                    for _, method in work_items
-                )
-                nonhierarchical_method_idx = 0
-                hierarchical_method_idx = nonhierarchical_method_count
+                    for method_name, mxfp8_error in mxfp8_errors.items():
+                        key = (target_bits, "MXFP8", method_name)
+                        trial_error_sums[key] += mxfp8_error
+                        trial_bias_sums[key] += mxfp8_bias_sums[method_name]
+                        trial_estimate_energy_sums[key] += mxfp8_estimate_energy_sums[
+                            method_name
+                        ]
 
-                for quantizer, method_name in work_items:
-                    if method_name in HIERARCHICAL_DYNAMIQ_METHODS:
-                        seed_method_idx = hierarchical_method_idx
-                        hierarchical_method_idx += 1
-                    else:
-                        seed_method_idx = nonhierarchical_method_idx
-                        nonhierarchical_method_idx += 1
-                    work_done += 1
-                    print_biased_error_progress(
-                        target_bits,
-                        stochastic_trial_idx,
-                        ntrial,
-                        method_name,
-                        work_done,
-                        total_work,
-                    )
-                    key = (target_bits, quantizer, method_name)
-
-                    if quantizer == "MXFP8":
-                        method_rng = np.random.default_rng(
+                if run_thc:
+                    for method_idx, method_name in enumerate(thc_methods):
+                        thc_rng = np.random.default_rng(
                             np.random.SeedSequence(
-                                [
-                                    args.seed,
-                                    n,
-                                    stochastic_trial_idx,
-                                    start,
-                                    target_idx,
-                                    seed_method_idx,
-                                    901,
-                                ]
-                            )
-                        )
-                        if method_name == "mxfp8_e4m3":
-                            estimate = (
-                                simulate_mxfp8_e4m3_sequential_aggregation_chunks(
-                                    mxfp8_centered_data,
-                                    method_rng,
-                                )
-                                + mxfp8_summed_bucket_means
-                            )
-                        else:
-                            estimate = (
-                                simulate_mxfp8_e4m3_aggregation_chunks(
-                                    mxfp8_centered_data,
-                                    method_rng,
-                                )
-                                + mxfp8_summed_bucket_means
-                            )
-                        estimate_prefix_vectors[key][start:end] += estimate.reshape(
-                            end - start,
-                            dynamiq_bucket_size,
-                        )
-                        continue
-
-                    if quantizer == "THC":
-                        method_rng = np.random.default_rng(
-                            np.random.SeedSequence(
-                                [
-                                    args.seed,
-                                    n,
-                                    stochastic_trial_idx,
-                                    start,
-                                    target_idx,
-                                    seed_method_idx,
-                                    991,
-                                ]
+                                [args.seed, n, trial_idx, start, target_idx, method_idx, 991]
                             )
                         )
                         if method_name == "thc_saturated":
-                            estimate = (
+                            thc_estimate = (
                                 simulate_thc_saturated_sequential_chunks(
-                                    dynamiq_centered_data,
+                                    centered_data,
                                     thc_configs[target_bits],
-                                    method_rng,
+                                    thc_rng,
                                     quantization_scale=thc_quantization_scale,
                                     gradient_length=thc_gradient_length,
                                 )
-                                + dynamiq_summed_bucket_means
+                                + summed_bucket_means
                             )
                         else:
-                            estimate = (
+                            thc_estimate = (
                                 simulate_thc_saturated_chunks(
-                                    dynamiq_centered_data,
+                                    centered_data,
                                     thc_configs[target_bits],
-                                    method_rng,
+                                    thc_rng,
                                     quantization_scale=thc_quantization_scale,
                                     gradient_length=thc_gradient_length,
                                 )
-                                + dynamiq_summed_bucket_means
+                                + summed_bucket_means
                             )
-                        estimate_prefix_vectors[key][start:end] += estimate
-                        continue
+                        trial_error_sums[(target_bits, "THC", method_name)] += np.sum(
+                            (batch_reference - thc_estimate) ** 2,
+                            dtype=FLOAT_DTYPE,
+                        )
+                        key = (target_bits, "THC", method_name)
+                        trial_bias_sums[key] += np.sum(
+                            batch_reference - thc_estimate,
+                            dtype=FLOAT_DTYPE,
+                        )
+                        trial_estimate_energy_sums[key] += np.sum(
+                            thc_estimate * thc_estimate,
+                            dtype=FLOAT_DTYPE,
+                        )
+                        if progress is not None:
+                            progress.advance(
+                                label=(
+                                    f"n={n} trial={trial_idx + 1}/{num_trials} "
+                                    f"{target_bits:g}b THC/{method_name} chunks {end}/{num_chunks}"
+                                )
+                            )
 
-                    quantizer_idx = 0 if quantizer == "AEE" else 1
-                    if method_name in HIERARCHICAL_DYNAMIQ_METHODS:
-                        for bit_idx, superbucket_bits in enumerate(DYNAMIQ_ALLOWED_BITS):
-                            local_superbucket_indices = np.flatnonzero(
-                                hierarchical_batch_bits == superbucket_bits
-                            )
-                            if local_superbucket_indices.size == 0:
+                for quantizer_idx, quantizer in enumerate(dynamiq_quantizers):
+                    for method_idx, method_name in enumerate(dynamiq_methods):
+                        if method_name not in nmse_accumulators[(target_bits, quantizer)]:
+                            continue
+
+                        for bit_idx, chunk_bits in enumerate(DYNAMIQ_ALLOWED_BITS):
+                            local_indices = np.flatnonzero(batch_bits == chunk_bits)
+                            if local_indices.size == 0:
+                                if progress is not None:
+                                    progress.advance(
+                                        label=(
+                                            f"n={n} trial={trial_idx + 1}/{num_trials} "
+                                            f"{target_bits:g}b {quantizer}/{method_name} "
+                                            f"{chunk_bits}bit chunks {end}/{num_chunks}"
+                                        )
+                                    )
                                 continue
 
                             method_rng = np.random.default_rng(
@@ -2326,150 +2431,108 @@ def build_fixed_data_biased_error_records_for_n(
                                     [
                                         args.seed,
                                         n,
-                                        stochastic_trial_idx,
+                                        trial_idx,
                                         start,
                                         target_idx,
                                         quantizer_idx,
-                                        seed_method_idx,
+                                        method_idx,
                                         bit_idx,
-                                        1301,
                                     ]
                                 )
                             )
-                            lookup_table = lookup_tables[quantizer][superbucket_bits]
-                            hierarchical_data_for_bit = hierarchical_centered_data[
-                                local_superbucket_indices
-                            ]
-                            if method_name == "dynamic_correlated_hierarchical":
-                                estimate = simulate_dynamic_correlated_hierarchical_superbuckets(
-                                    hierarchical_data_for_bit,
+                            lookup_table = lookup_tables[quantizer][chunk_bits]
+                            chunk_data = centered_data[local_indices]
+                            if method_name == "dynamic_range":
+                                estimate = simulate_dynamic_downsampling_chunks(
+                                    chunk_data,
                                     lookup_table,
                                     method_rng,
-                                    bucket_size=dynamiq_bucket_size,
+                                    scale_rounding=args.dynamic_range_scale_rounding,
+                                )
+                            elif method_name == "dynamic_correlated":
+                                estimate = simulate_dynamic_downsampling_chunks(
+                                    chunk_data,
+                                    lookup_table,
+                                    method_rng,
+                                    correlated=True,
                                     scale_rounding=args.dynamic_correlated_scale_rounding,
                                 )
                             else:
-                                estimate = (
-                                    simulate_dynamic_correlated_hierarchical_butterfly_superbuckets(
-                                        hierarchical_data_for_bit,
-                                        lookup_table,
-                                        method_rng,
-                                        bucket_size=dynamiq_bucket_size,
-                                        scale_rounding=args.dynamic_correlated_scale_rounding,
+                                estimate = simulate_butterfly_dynamic_range_chunks(
+                                    chunk_data,
+                                    lookup_table,
+                                    method_rng,
+                                    scale_rounding=args.butterfly_scale_rounding,
+                                )
+
+                            estimate = estimate + summed_bucket_means[local_indices]
+                            key = (target_bits, quantizer, method_name)
+                            trial_error_sums[key] += np.sum(
+                                (batch_reference[local_indices] - estimate) ** 2,
+                                dtype=FLOAT_DTYPE,
+                            )
+                            trial_bias_sums[key] += np.sum(
+                                batch_reference[local_indices] - estimate,
+                                dtype=FLOAT_DTYPE,
+                            )
+                            trial_estimate_energy_sums[key] += np.sum(
+                                estimate * estimate,
+                                dtype=FLOAT_DTYPE,
+                            )
+                            if progress is not None:
+                                progress.advance(
+                                    label=(
+                                        f"n={n} trial={trial_idx + 1}/{num_trials} "
+                                        f"{target_bits:g}b {quantizer}/{method_name} "
+                                        f"{chunk_bits}bit chunks {end}/{num_chunks}"
                                     )
                                 )
-                            estimate += hierarchical_summed_superbucket_means[
-                                local_superbucket_indices
-                            ]
-                            global_superbucket_indices = (
-                                hierarchical_start + local_superbucket_indices
-                            )
-                            estimate_prefix_vectors[key].reshape(
-                                num_superbuckets,
-                                dynamiq_super_bucket_size,
-                            )[global_superbucket_indices] += estimate
-                        continue
 
-                    for bit_idx, chunk_bits in enumerate(DYNAMIQ_ALLOWED_BITS):
-                        local_indices = np.flatnonzero(batch_bits == chunk_bits)
-                        if local_indices.size == 0:
-                            continue
-
-                        method_rng = np.random.default_rng(
-                            np.random.SeedSequence(
-                                [
-                                    args.seed,
-                                    n,
-                                    stochastic_trial_idx,
-                                    start,
-                                    target_idx,
-                                    quantizer_idx,
-                                    seed_method_idx,
-                                    bit_idx,
-                                    1201,
-                                ]
-                            )
-                        )
-                        lookup_table = lookup_tables[quantizer][chunk_bits]
-                        chunk_data = dynamiq_centered_data[local_indices]
-                        if method_name == "dynamic_range":
-                            estimate = simulate_dynamic_downsampling_chunks(
-                                chunk_data,
-                                lookup_table,
-                                method_rng,
-                                scale_rounding=args.dynamic_range_scale_rounding,
-                            )
-                        elif method_name == "dynamic_correlated":
-                            estimate = simulate_dynamic_downsampling_chunks(
-                                chunk_data,
-                                lookup_table,
-                                method_rng,
-                                correlated=True,
-                                scale_rounding=args.dynamic_correlated_scale_rounding,
-                            )
-                        else:
-                            estimate = simulate_butterfly_dynamic_range_chunks(
-                                chunk_data,
-                                lookup_table,
-                                method_rng,
-                                scale_rounding=args.butterfly_scale_rounding,
-                            )
-
-                        estimate = estimate + dynamiq_summed_bucket_means[local_indices]
-                        estimate_prefix_vectors[key][start + local_indices] += estimate
-
-            trials_to_date = stochastic_trial_idx + 1
-            reference_prefix_vector = FLOAT_DTYPE(trials_to_date) * reference_vector
-            log_rows: list[dict[str, object]] = []
-            for quantizer, method_name in work_items:
-                key = (target_bits, quantizer, method_name)
-                prefix_diff = estimate_prefix_vectors[key] - reference_prefix_vector
-                prefix_diff_l2_norm = vector_l2_norm(prefix_diff)
-                log_rows.append(
-                    {
-                        "n": n,
-                        "input_distribution": args.input_distribution,
-                        "target_bits": round(target_bits, 6),
-                        "dynamiq_payload_bits": round(
-                            dynamiq_payload_bits_by_target[target_bits],
-                            6,
-                        ),
-                        "trial_idx": stochastic_trial_idx,
-                        "trials_to_date": trials_to_date,
-                        "quantizer": quantizer,
-                        "method": method_name,
-                        "prefix_diff_l2_norm": prefix_diff_l2_norm,
-                        "method_biased_error": prefix_diff_l2_norm,
-                    }
+        for target_bits, quantizer in metric_keys:
+            for method in nmse_accumulators[(target_bits, quantizer)]:
+                error_sum = trial_error_sums[(target_bits, quantizer, method)]
+                nmse_accumulators[(target_bits, quantizer)][method] += float(
+                    error_sum / input_energy
                 )
-            dump_biased_error_progress_log(args.progress_log, log_rows)
-        if work_items:
-            print()
+                vnmse_accumulators[(target_bits, quantizer)][method] += float(
+                    error_sum / reference_energy
+                )
+                biased_error_accumulators[(target_bits, quantizer)][method] += float(
+                    np.abs(trial_bias_sums[(target_bits, quantizer, method)])
+                    / (
+                        np.sqrt(trial_estimate_energy_sums[(target_bits, quantizer, method)])
+                        + FLOAT_DTYPE(EPS)
+                    )
+                )
 
-    repeated_reference_vector = FLOAT_DTYPE(ntrial) * reference_vector
     for target_bits, quantizer in metric_keys:
         metric_values: dict[str, float | None] = {}
         for method in requested_methods:
-            if method in supported_methods_by_key[(target_bits, quantizer)]:
-                key = (target_bits, quantizer, method)
-                metric_values[f"{method}_biased_error"] = float(
-                    vector_l2_norm(estimate_prefix_vectors[key] - repeated_reference_vector)
+            if method in nmse_accumulators[(target_bits, quantizer)]:
+                metric_values[f"{method}_nmse"] = (
+                    nmse_accumulators[(target_bits, quantizer)][method] / num_trials
+                )
+                metric_values[f"{method}_vnmse"] = (
+                    vnmse_accumulators[(target_bits, quantizer)][method] / num_trials
+                )
+                metric_values[f"{method}_biased_error"] = (
+                    biased_error_accumulators[(target_bits, quantizer)][method] / num_trials
                 )
             else:
+                metric_values[f"{method}_nmse"] = None
+                metric_values[f"{method}_vnmse"] = None
                 metric_values[f"{method}_biased_error"] = None
 
-        thc_config = thc_configs.get(target_bits) if quantizer == "THC" else None
-        allocation = allocations[target_bits]
-        hierarchical_allocation = (
-            hierarchical_allocations.get(target_bits)
-            if quantizer in {"AEE", "MEE"}
-            else None
-        )
+        thc_config = thc_configs[target_bits] if quantizer == "THC" else None
+        avg_counts = {
+            bits: allocation_count_sums[target_bits][bits] / num_trials
+            for bits in DYNAMIQ_ALLOWED_BITS
+        }
         record = {
             "n": n,
-            "schedule": "fixed_data_biased_error",
+            "schedule": "dynamiq",
             "schedule_desc": (
-                f"Fixed data rerun biased error; DynamiQ m={num_chunks}; "
+                f"DynamiQ m={num_chunks}; "
                 f"{dynamiq_input_distribution_description(args)}; "
                 f"headroom={args.dynamiq_headroom_bits}"
             ),
@@ -2495,98 +2558,18 @@ def build_fixed_data_biased_error_records_for_n(
                 "THC",
                 requested_methods,
             ) if quantizer == "THC" else None,
-            "ntrial": ntrial,
-            "trials": ntrial,
-            "gradient_length": gradient_length,
+            "trials": num_trials,
             "num_chunks": num_chunks,
-            "dynamiq_bucket_size": dynamiq_bucket_size,
-            "dynamiq_super_bucket_size": (
-                dynamiq_super_bucket_size if hierarchical_allocation is not None else None
-            ),
-            "dynamiq_buckets_per_super_bucket": (
-                buckets_per_superbucket if hierarchical_allocation is not None else None
-            ),
-            "dynamiq_num_super_buckets": (
-                num_superbuckets if hierarchical_allocation is not None else None
-            ),
-            "hierarchical_scale_code_dtype": (
-                "uint8" if hierarchical_allocation is not None else None
-            ),
-            "hierarchical_super_scale_dtype": (
-                "bfloat16" if hierarchical_allocation is not None else None
-            ),
-            "hierarchical_scale_rounding": (
-                "ceil" if hierarchical_allocation is not None else None
-            ),
-            "mxfp8_bucket_size": mxfp8_bucket_size,
-            "mxfp8_num_buckets": (
-                gradient_length // mxfp8_bucket_size
-                if gradient_length % mxfp8_bucket_size == 0
-                else None
-            ),
-            "thc_quantization_scale_count": 1 if quantizer == "THC" else None,
             "chunk_batch_size": args.chunk_batch_size,
-            "num_2bit_chunks": allocation.counts_by_bit[2],
-            "num_4bit_chunks": allocation.counts_by_bit[4],
-            "num_8bit_chunks": allocation.counts_by_bit[8],
-            "num_16bit_chunks": allocation.counts_by_bit[16],
-            "avg_2bit_chunks": allocation.counts_by_bit[2],
-            "avg_4bit_chunks": allocation.counts_by_bit[4],
-            "avg_8bit_chunks": allocation.counts_by_bit[8],
-            "avg_16bit_chunks": allocation.counts_by_bit[16],
-            "l816": allocation.l816,
-            "l48": allocation.l48,
-            "l24": allocation.l24,
-            "avg_l816": allocation.l816,
-            "avg_l48": allocation.l48,
-            "avg_l24": allocation.l24,
-            "allocation_mode": allocation.mode,
-            "full_allocation_trials": int(allocation.mode == "full"),
-            "reduced_no_16_trials": int(allocation.mode == "reduced_no_16"),
-            "hierarchical_num_2bit_super_buckets": (
-                hierarchical_allocation.counts_by_bit[2]
-                if hierarchical_allocation is not None
-                else None
-            ),
-            "hierarchical_num_4bit_super_buckets": (
-                hierarchical_allocation.counts_by_bit[4]
-                if hierarchical_allocation is not None
-                else None
-            ),
-            "hierarchical_num_8bit_super_buckets": (
-                hierarchical_allocation.counts_by_bit[8]
-                if hierarchical_allocation is not None
-                else None
-            ),
-            "hierarchical_num_16bit_super_buckets": (
-                hierarchical_allocation.counts_by_bit[16]
-                if hierarchical_allocation is not None
-                else None
-            ),
-            "hierarchical_l816": (
-                hierarchical_allocation.l816
-                if hierarchical_allocation is not None
-                else None
-            ),
-            "hierarchical_l48": (
-                hierarchical_allocation.l48
-                if hierarchical_allocation is not None
-                else None
-            ),
-            "hierarchical_l24": (
-                hierarchical_allocation.l24
-                if hierarchical_allocation is not None
-                else None
-            ),
-            "hierarchical_allocation_mode": (
-                hierarchical_allocation.mode
-                if hierarchical_allocation is not None
-                else None
-            ),
-            "reference_vector_l2_norm": vector_l2_norm(reference_vector),
-            "reference_vector_l2_norm_times_ntrial": vector_l2_norm(
-                repeated_reference_vector
-            ),
+            "avg_2bit_chunks": avg_counts[2],
+            "avg_4bit_chunks": avg_counts[4],
+            "avg_8bit_chunks": avg_counts[8],
+            "avg_16bit_chunks": avg_counts[16],
+            "avg_l816": allocation_boundary_sums[target_bits]["l816"] / num_trials,
+            "avg_l48": allocation_boundary_sums[target_bits]["l48"] / num_trials,
+            "avg_l24": allocation_boundary_sums[target_bits]["l24"] / num_trials,
+            "full_allocation_trials": allocation_mode_counts[target_bits]["full"],
+            "reduced_no_16_trials": allocation_mode_counts[target_bits]["reduced_no_16"],
             **metric_values,
         }
         records.append(record)
@@ -2599,14 +2582,16 @@ def build_fixed_data_biased_error_records_for_n(
 def build_dynamiq_records(
     args: argparse.Namespace,
     emit_records: bool = False,
+    progress: WorkloadProgress | None = None,
 ) -> list[dict[str, object]]:
     records: list[dict[str, object]] = []
     for n in iter_world_sizes(args.min_log_n, args.max_log_n):
         records.extend(
-            build_fixed_data_biased_error_records_for_n(
+            build_dynamiq_records_for_n(
                 args,
                 n,
                 emit_records=emit_records,
+                progress=progress,
             )
         )
     return records
@@ -2615,26 +2600,42 @@ def build_dynamiq_records(
 def build_records(
     args: argparse.Namespace,
     emit_records: bool = False,
+    progress: WorkloadProgress | None = None,
 ) -> list[dict[str, object]]:
-    return build_dynamiq_records(args, emit_records=emit_records)
+    if args.same_bitrate:
+        return build_same_bitrate_records(
+            args,
+            emit_records=emit_records,
+            progress=progress,
+        )
+    return build_dynamiq_records(
+        args,
+        emit_records=emit_records,
+        progress=progress,
+    )
 
 
 def print_record(record: dict[str, object], methods: list[str]) -> None:
     supported_methods = [
-        method for method in methods if record.get(f"{method}_biased_error") is not None
+        method for method in methods if record[f"{method}_nmse"] is not None
     ]
     metric_str = " ".join(
+        f"{method}_nmse={record[f'{method}_nmse']:.6e} "
+        f"{method}_vnmse={record[f'{method}_vnmse']:.6e} "
         f"{method}_biased_error={record[f'{method}_biased_error']:.6e}"
         for method in supported_methods
     )
-    if record["quantizer"] == "THC":
+    if record["quantizer"] in {"QSGD", "THC"}:
         aux_str = (
             f"preq_bits={int(record['prequant_bits']):<2d} "
             f"preq_levels={int(record['prequant_levels']):<6d} "
             f"acc_max={int(record['accumulator_max']):<6d}"
         )
-        reduce_strategy = record.get("thc_reduce_strategy") or "butterfly"
-        aux_str += f" had_dim={int(record['hadamard_dim']):<6d} reduce={reduce_strategy}"
+        if record["quantizer"] == "THC":
+            reduce_strategy = record.get("thc_reduce_strategy") or "butterfly"
+            aux_str += f" had_dim={int(record['hadamard_dim']):<6d} reduce={reduce_strategy}"
+        else:
+            aux_str += "              "
     elif record["quantizer"] == "MXFP8":
         reduce_strategy = record.get("mxfp8_reduce_strategy") or "butterfly"
         aux_str = f"format=e4m3fn reduce={reduce_strategy}"
@@ -2646,31 +2647,18 @@ def print_record(record: dict[str, object], methods: list[str]) -> None:
     levels_str = "mixed" if levels is None else str(int(levels))
 
     allocation_str = ""
-    if record.get("schedule") in {"dynamiq", "fixed_data_biased_error"} and record["quantizer"] in {"AEE", "MEE"}:
+    if record.get("schedule") == "dynamiq" and record["quantizer"] in {"AEE", "MEE"}:
         allocation_str = (
             " alloc=[2:{avg_2:.1f} 4:{avg_4:.1f} 8:{avg_8:.1f} 16:{avg_16:.1f}]"
-            " mode={mode}"
+            " reduced={reduced:d}/{trials:d}"
         ).format(
             avg_2=float(record["avg_2bit_chunks"]),
             avg_4=float(record["avg_4bit_chunks"]),
             avg_8=float(record["avg_8bit_chunks"]),
             avg_16=float(record["avg_16bit_chunks"]),
-            mode=str(record.get("allocation_mode", "-")),
+            reduced=int(record["reduced_no_16_trials"]),
+            trials=int(record["trials"]),
         )
-        if any(
-            record.get(f"{method}_biased_error") is not None
-            for method in HIERARCHICAL_DYNAMIQ_METHODS
-        ):
-            allocation_str += (
-                " hier_alloc=[2:{num_2:d} 4:{num_4:d} 8:{num_8:d} 16:{num_16:d}]"
-                " hier_mode={mode}"
-            ).format(
-                num_2=int(record["hierarchical_num_2bit_super_buckets"]),
-                num_4=int(record["hierarchical_num_4bit_super_buckets"]),
-                num_8=int(record["hierarchical_num_8bit_super_buckets"]),
-                num_16=int(record["hierarchical_num_16bit_super_buckets"]),
-                mode=str(record.get("hierarchical_allocation_mode", "-")),
-            )
     print(
         "n={n:<7d} schedule={schedule:<6s} quantizer={quantizer:<3s} "
         "bits={bit_equiv:<7.3f} levels={levels:<7s} {aux_str} {metric_str}{allocation_str}".format(
@@ -2706,10 +2694,28 @@ def write_csv(records: list[dict[str, object]], output_path: Path) -> None:
 
 def main() -> None:
     args = build_parser().parse_args()
-    initialize_biased_error_progress_log(args.progress_log)
-    if args.progress_log is not None:
-        print(f"Writing trial-to-date biased-error progress log to {args.progress_log}")
-    records = build_records(args, emit_records=True)
+    progress = None
+    if not args.no_progress:
+        progress = WorkloadProgress(
+            estimate_workload(args),
+            min_interval=args.progress_interval,
+        )
+
+    try:
+        records = build_records(
+            args,
+            emit_records=progress is None,
+            progress=progress,
+        )
+    except Exception:
+        if progress is not None:
+            print(file=sys.stderr, flush=True)
+        raise
+
+    if progress is not None:
+        progress.close()
+        print_records(records, list(args.methods))
+
     if args.output is not None and records:
         write_csv(records, args.output)
 

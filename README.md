@@ -451,27 +451,35 @@ supported log formats, outputs, and fixed style table.
 
 ## Large-Scale Simulation (Section 6.2, Table 7, and Figure 19)
 
-Run the complete Section 6.2 and Table 7 simulation matrix from the repository
-root with one command:
+The recovered vNMSE simulator and Table 7 launcher are under
+`large_scale_sim/`. They need Python 3 and NumPy and run on a CPU without the
+GPU/RDMA testbed. From the repository root:
 
 ```bash
-cd "$DYNAMIQ_HOME"
-./large_scale_sim/run_camera_ready_experiments.sh
+conda activate llm
+python large_scale_sim/run_table7.py --dry-run
+python large_scale_sim/run_table7.py
 ```
 
-The launcher uses `N=8192`, average bit budgets `b={5, 6, 8.5}`, and both the
-log-normal and double-log-normal input distributions. It evaluates only the
-camera-ready methods: correlated hierarchical DynamiQ MEE and MXFP8 E4M3, each
-with ring and Butterfly aggregation. THC and AEE are excluded. Final CSVs,
-trial-to-date CSVs, and console logs are written under a timestamped directory
-in `large_scale_sim/results/`.
+The launcher explicitly selects 8,192 workers, 524,288 groups of 16 coordinates,
+bit budgets 5, 6, and 8.5, and double-log-normal inputs. It runs seeds 6–9 with
+one trial each, evaluating DynamiQ MEE and MXFP8 E4M3 with ring and butterfly
+aggregation. It saves per-seed CSVs/logs, averaged vNMSE tables, commands, and
+settings with elapsed times under `large_scale_sim/results/`. Pass
+`--input-distribution lognormal` to investigate the alternative distribution.
+The existing `run_camera_ready_experiments.sh` delegates to this launcher.
 
-For a quick end-to-end check before the full run:
+For a short end-to-end check:
 
 ```bash
-LOG_N=7 NTRIALS=1 NUM_CHUNKS=512 \
-  ./large_scale_sim/run_camera_ready_experiments.sh
+python large_scale_sim/run_table7.py --log-n 7 --num-chunks 512 --repeats 2
 ```
+
+Four recovered historical DynamiQ averages match Table 7 at the published
+precision. Other entries and the recovered sample dimensions differ from the
+paper; a full-scale rerun with this recovered source has not yet been verified.
+See [the Table 7 guide](large_scale_sim/README.md#table-7-simulation-workflow-section-62)
+for exact settings, the archived CSVs, and remaining discrepancies.
 
 Reproduce the empirical and fitted CDF curves in Figure 19 with:
 
@@ -496,9 +504,27 @@ This repository contains the testbed and simulation artifact code for DynamiQ co
 
 * `cuda_kernels/`: CUDA compression and decompression kernels used by the DynamiQ communication hooks.
 * `large_scale_sim/`: Section 6.2 and Table 7 aggregation-error simulations and the Figure 19 CDF fit.
-* `plotting/`: manifest-driven time-to-accuracy plotting from simulation convergence and measured testbed timing.
+* `plotting/`: time-to-accuracy plotting and vNMSE calculation/curves from simulation error logs.
 * `rdma_comm_compress/`: RDMA/NVLink communication microbenchmarks and the staged GPU→CPU→RDMA→CPU→GPU transport used by the hooks.
 * `simulations_llm/`: simulation-based distributed LLM training experiments and their launch scripts.
 * `testbed_evaluation/`: end-to-end training evaluations for causal language modeling, MMLU, and Wikitext-103 masked language modeling.
 
-Figures and tables that are reproducible using this repository: `Figure 4, 5, 6`, `Table 3`, `Figure 7`, `Table 4, 5, 7`, `Figure 14, 15, 16` (zoomed-out versions), `Figure 9, 10, and 19`.
+Figures covered by this repository: Figures 4, 5, 6, 7, 9, 10, 18, and 19, and
+Figures 14, 15, and 16 (zoomed-out versions).
+
+Tables covered by the artifact:
+
+| Table | Reproduction workflow |
+| --- | --- |
+| Tables 3, 4, and 5 | The simulation and testbed evaluation workflows described above |
+| **Table 7** | [`large_scale_sim/`](large_scale_sim/README.md#table-7-simulation-workflow-section-62), launched with `python large_scale_sim/run_table7.py`; recovered configuration and historical matches are documented, with remaining discrepancies identified |
+
+For Figure 18, run the [simulation workflows](simulations_llm/README.md) for
+each workload and aggregation method with `--measure_comm_error`, then use
+[the vNMSE postprocessor](plotting/README.md#vnmse-figure-18) on the
+generated `log.txt` or `comm_error_vnmse.tsv` files to calculate and plot the
+per-round error curves. The shared logs are examples for checking this
+postprocessing; the simulation code generates the logs for the full figure.
+The authors have confirmed that this workflow reproduces the Figure 18 results.
+
+

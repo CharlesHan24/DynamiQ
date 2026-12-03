@@ -1,0 +1,5 @@
+label,source,source_sha256,rows_available,rows_used,first_record_index,last_record_index,denominator_epsilon,mean_vnmse,stddev_vnmse,min_vnmse,max_vnmse,zero_norm_rows
+BF16,/cluster/project2/gcreduce_data/dynamiq_results/results_bf16/log.txt,7f0be3ee5d049fb83c8f59550226a0795409d3d393ffd647df7999355ad20924,22408,10000,0,9999,1e-11,0.0,0.0,0.0,0.0,0
+DynamiQ,/cluster/project2/gcreduce_data/dynamiq_results/results_dynamiq/log.txt,c19042960bb825b3edd16f34eaa2d264c1783b99c9d8f370c877f990225bb571,22408,10000,0,9999,1e-11,0.0009611089966544335,0.00039032291632976214,0.0,0.0035033929863912206,0
+MXFP8,/cluster/project2/gcreduce_data/dynamiq_results/results_mxfp8/log.txt,999143a4692315de6a3c623cfa472828bfe26b0c1641be469fa9b2221ff1221c,22408,10000,0,9999,1e-11,0.002986479213240082,0.0003453393424166126,0.0,0.004326260572232757,0
+MXFP4,/cluster/project2/gcreduce_data/dynamiq_results/results_mxfp4/log.txt,01bd1d52c6f469aade55e7beb786a9b18cf0b8157f67c598fe441b5d39a24a76,22408,10000,0,9999,1e-11,0.09038360277664234,0.01470719804956616,0.0,0.25726096154035877,0

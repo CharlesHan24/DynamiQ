@@ -203,10 +203,19 @@ simulations_llm/submit_qsub_simulation_matrix.zsh \
 ```
 
 With `--measure_comm_error`, rank 0 computes the exact all-reduce result for
-each gradient bucket and writes cumulative per-step error data under each
-method's `output/` directory. The legacy raw L2 sums are appended to `log.txt`.
+each gradient bucket and writes error data summed across buckets for each
+backward pass under each method's `output/` directory. The counters reset after
+each logged pass. The legacy raw squared L2 sums are appended to `log.txt`.
 The easier-to-parse file is `comm_error_vnmse.tsv`, whose `vnmse` column is
-`l2_error / l2_norm`.
+`l2_error / (l2_norm + 1e-11)`.
+
+This logging provides the inputs for Figure 18: run the four workloads and
+their aggregation methods with communication-error measurement enabled, then
+calculate and plot the generated logs using the
+[Figure 18 workflow](../plotting/README.md#reproduce-figure-18). The shared
+sample logs demonstrate the postprocessing; fresh simulation runs generate
+the logs for the full figure. The authors have confirmed agreement with the
+published Figure 18 results.
 
 ## Task Format
 
@@ -373,6 +382,18 @@ experiment_<index>_<task>_<label>_<workers>w/
 When communication-error logging is enabled, `log.txt` keeps the legacy raw
 `l2_error l2_norm pred_l2_norm` rows, and `comm_error_vnmse.tsv` records the same
 values with headers plus `vnmse`. These vNMSE results can be used to reproduce Table 3.
+
+Calculate the per-record values and their arithmetic mean without running
+training again:
+
+```bash
+python plotting/calculate_vnmse.py /path/to/output/log.txt \
+  --labels DynamiQ --output-dir results/vnmse_dynamiq --plot
+```
+
+Run this from the repository root. Omit `--plot` for CSV-only processing with
+no plotting dependency. The [postprocessing guide](../plotting/README.md#vnmse-figure-18)
+explains explicit row selection and the Figure 18 reproduction workflow.
 
 ## Troubleshooting
 

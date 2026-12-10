@@ -217,3 +217,65 @@ order. They match `plot_accuracy7.py`:
 
 Known method names are inferred automatically, but explicitly recording
 `style_key` in camera-ready manifests is recommended.
+
+## Supplemental figures 1, 3 and 12
+
+Run these commands from the artifact root with Python 3.9+, NumPy and Matplotlib.
+The commands read trusted NumPy pickle streams and write one multi-panel PDF per
+figure. The PNGs in `plotting/reference_outputs/supplemental/` are excerpts
+from the published paper. They provide a visual reference for Figures 1 and 12.
+
+### Figure 3 — included measurements
+
+```sh
+python plotting/plot_figure_1_3_12.py 3 --output figure3.pdf
+```
+
+The two original histogram dumps are in `plotting/figure3_inputs/`.
+The unsuffixed file matches the LLaMA 1B MMLU panel and the `_2.dat` file
+matches Gemma 1B Chat. The hook counted the square root of the sum of worker
+squared norms in base-1.05 log bins with offset 5000. The plot uses the first
+of the two arrays in each dump, maps bin indices back to squared-norm units
+and includes all histogram mass in the CDF. The dashed lines are the historical
+2-to-4 and 4-to-8 thresholds. With a different run, pass its histograms via
+`--llama` and `--gemma` and its cutoffs via `--thresholds T24 T48`.
+
+### Figure 1 — requires two aggregate-gradient dumps
+
+```sh
+python plotting/plot_figure_1_3_12.py 1 --llama llama/whole_agg_gradient.dat \
+  --gemma gemma/whole_agg_gradient_2.dat --seed 0 --output figure1.pdf
+```
+
+Replace the example paths with the corresponding workload files. Each pickle
+contains one flat ground-truth gradient bucket averaged across workers, as
+written to `whole_agg_gradient_fout` by `wrapper_hook`. For each panel the
+script drops each bucket's incomplete tail, pools the retained coordinates and
+compares contiguous groups with a shuffle of that same pool. The group sizes
+are 16 and 256. The old script did not record a shuffle seed. Allow RAM for the
+retained coordinates of one workload plus a bucket and norm-calculation workspace.
+
+### Figure 12 — requires four hierarchical error logs
+
+```sh
+python plotting/plot_figure_1_3_12.py 12 \
+  --llama-mee llama/mee.dat --llama-aee llama/aee.dat \
+  --gemma-mee gemma/mee.dat --gemma-aee gemma/aee.dat
+```
+
+Supply a non-uniform (MEE) and uniform (AEE) log for each workload. These are
+the hierarchical `static_error_log_*.dat` files. Each record stores six 1-D
+arrays, alternating squared error and squared ground-truth norm in high, 4-bit
+and 2-bit allocation order. The hierarchy determines the allocation per
+super-group, but the writer takes each norm over an individual group.
+
+For each super-group, the script sums the squared errors of its 16 consecutive
+groups and divides by the sum of their reference energies. It uses this
+calculation for both methods, reports excluded zero-energy super-groups and
+writes `figure12.pdf` by default. The hook passes 7 to the high-slot quantizer,
+while the paper labels that panel 8b. The plot labels this panel “high slot”.
+
+The aggregate-gradient and hierarchical error streams are external inputs.
+A rank/bucket PyTorch snapshot is a different format and contains no measured
+uniform or non-uniform quantization errors. Use `--help` after each figure
+number for the available options.

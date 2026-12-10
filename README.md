@@ -449,6 +449,15 @@ See [plotting/README.md](plotting/README.md) for the complete manifest schema,
 supported log formats, outputs, and fixed style table.
 
 
+### Supplemental Figures 1, 3 and 12
+
+The supplemental plotter is `plotting/plot_figure_1_3_12.py`, which regenerates Figure 1/3/12. For example, to regenerate Figure 3, simply run:
+
+```bash
+python plotting/plot_figure_1_3_12.py 3 --output figure3.pdf
+```
+For reproduction, we have included the corresponding gradient distribution data.
+
 ## Large-Scale Simulation (Section 6.2, Table 7, and Figure 19)
 
 The recovered vNMSE simulator and Table 7 launcher are under
@@ -504,13 +513,12 @@ This repository contains the testbed and simulation artifact code for DynamiQ co
 
 * `cuda_kernels/`: CUDA compression and decompression kernels used by the DynamiQ communication hooks.
 * `large_scale_sim/`: Section 6.2 and Table 7 aggregation-error simulations and the Figure 19 CDF fit.
-* `plotting/`: time-to-accuracy plotting and vNMSE calculation/curves from simulation error logs.
+* `plotting/`: time-to-accuracy plotting, vNMSE calculation/curves from simulation error logs, and supplemental Figures 1, 3 and 12.
 * `rdma_comm_compress/`: RDMA/NVLink communication microbenchmarks and the staged GPU→CPU→RDMA→CPU→GPU transport used by the hooks.
 * `simulations_llm/`: simulation-based distributed LLM training experiments and their launch scripts.
 * `testbed_evaluation/`: end-to-end training evaluations for causal language modeling, MMLU, and Wikitext-103 masked language modeling.
 
-Figures covered by this repository: Figures 4, 5, 6, 7, 9, 10, 18, and 19, and
-Figures 14, 15, and 16 (zoomed-out versions).
+Figures covered by this repository include Figures 1, 3, 4, 5, 6, 7, 9, 10, 12, 18, 19, and Figures 14, 15, and 16 (zoomed-out versions). Plotting support for
 
 Tables covered by the artifact:
 

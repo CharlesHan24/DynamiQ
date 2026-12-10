@@ -426,6 +426,26 @@ simulations_llm/submit_qsub_simulation_matrix.zsh --dry-run
 simulations_llm/submit_qsub_simulation_matrix.zsh --launch-mode direct --dry-run
 ```
 
+### TinyBERT GLUE Scalability (Figure 11)
+
+The TinyBERT/QNLI experiment is
+`simulations_llm/distributed_glue.py`. It uses the shared DDP communication hooks,
+keeps a global batch of 1,024 across worker counts, and logs validation cross
+entropy and vNMSE. The default learning rate is `2e-4` and the default seed is 63.
+
+From the repository root on eight allocated GPUs, run the BF16 baseline.
+
+```bash
+torchrun --standalone --nproc_per_node=8 simulations_llm/distributed_glue.py \
+  --aggregation_method bf16 --output_dir simulations_llm/results/qnli-8-bf16
+```
+
+The [Figure 11 instructions](simulations_llm/README.md#tinybert-glue-scalability-figure-11) cover the method matrix,
+8–64 workers, random-input preparation, the training schedule and
+the loss comparison against BF16. The script uses the current hooks;
+agreement with the original Figure 11 requires validation, including THC's
+historical 12-bit setting above eight workers.
+
 ### Time-to-Accuracy Figures
 
 After running a simulation and its matching testbed experiment, copy the
@@ -515,10 +535,10 @@ This repository contains the testbed and simulation artifact code for DynamiQ co
 * `large_scale_sim/`: Section 6.2 and Table 7 aggregation-error simulations and the Figure 19 CDF fit.
 * `plotting/`: time-to-accuracy plotting, vNMSE calculation/curves from simulation error logs, and supplemental Figures 1, 3 and 12.
 * `rdma_comm_compress/`: RDMA/NVLink communication microbenchmarks and the staged GPU→CPU→RDMA→CPU→GPU transport used by the hooks.
-* `simulations_llm/`: simulation-based distributed LLM training experiments and their launch scripts.
+* `simulations_llm/`: distributed LLM and TinyBERT GLUE training experiments, shared communication hooks, and launch scripts.
 * `testbed_evaluation/`: end-to-end training evaluations for causal language modeling, MMLU, and Wikitext-103 masked language modeling.
 
-Figures covered by this repository include Figures 1, 3, 4, 5, 6, 7, 9, 10, 12, 18, 19, and Figures 14, 15, and 16 (zoomed-out versions). Plotting support for
+Figures covered by this repository include Figures 1, 3, 4, 5, 6, 7, 9, 10, 11, 12, 18, 19, and Figures 14, 15, and 16 (zoomed-out versions). 
 
 Tables covered by the artifact:
 
